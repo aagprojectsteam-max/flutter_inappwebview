@@ -1,6 +1,7 @@
 #include "custom_platform_view.h"
 
 #include <gdk/gdk.h>
+#include <gtk/gtk.h>
 
 #include <cstring>
 
@@ -8,6 +9,7 @@
 #include "../utils/log.h"
 #include "inappwebview_egl_texture.h"
 #include "inappwebview_texture.h"
+#include "zero_copy.h"
 
 namespace flutter_inappwebview_plugin {
 
@@ -101,10 +103,21 @@ CustomPlatformView::CustomPlatformView(FlBinaryMessenger* messenger,
   // The EGL texture handles both EGL and SHM modes internally, providing the best
   // performance for each environment.
   if (UseGLTexture()) {
+    // Keep the producer and consumer on the same rendering path. Set this
+    // before constructing the texture so the first WPE frame is eligible for
+    // pixel upload when zero-copy has been explicitly disabled.
+    webview_->SetInlineFlutterTextureConsumer(true);
+    const bool inline_zero_copy_enabled = !IsZeroCopyDisabled();
+#ifdef HAVE_WPE_PLATFORM
+    webview_->SetInlineFlutterEglImportEnabled(inline_zero_copy_enabled);
+    webview_->SetSkipPixelReadback(inline_zero_copy_enabled);
+#else
+    // The legacy export API provides WPE-created EGL images, not DMA-BUF planes
+    // for Flutter's EGLDisplay. Keep its existing pixel readback fallback.
+    webview_->SetInlineFlutterEglImportEnabled(false);
+    webview_->SetSkipPixelReadback(false);
+#endif
     texture_ = FL_TEXTURE(inappwebview_egl_texture_new(webview_.get()));
-    // In zero-copy EGL mode, we don't need pixel readback. The texture re-imports
-    // the DMA-BUF into Flutter's current EGLDisplay during populate().
-    webview_->SetSkipPixelReadback(true);
     debugLog("CustomPlatformView: using GL texture (hardware accelerated)");
   } else {
     texture_ = FL_TEXTURE(inappwebview_texture_new(webview_.get()));
@@ -478,6 +491,29 @@ void CustomPlatformView::HandleMethodCallImpl(FlMethodCall* method_call) {
 
     if (webview_) {
       webview_->setFocused(focused);
+    }
+    fl_method_call_respond_success(method_call, nullptr, nullptr);
+    return;
+  }
+
+  // setHostView: {windowHandle, flutterViewHandle} - the Flutter view showing
+  // this webview moved to another window (multi-window support).
+  if (strcmp(method, "setHostView") == 0) {
+    if (webview_ && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      GtkWindow* window = nullptr;
+      FlView* fl_view = nullptr;
+      auto windowHandleOpt = get_optional_fl_map_value<int64_t>(args, "windowHandle");
+      if (windowHandleOpt.has_value() && windowHandleOpt.value() != 0) {
+        window = GTK_WINDOW(reinterpret_cast<gpointer>(
+            static_cast<intptr_t>(windowHandleOpt.value())));
+      }
+      auto flutterViewHandleOpt =
+          get_optional_fl_map_value<int64_t>(args, "flutterViewHandle");
+      if (flutterViewHandleOpt.has_value() && flutterViewHandleOpt.value() != 0) {
+        fl_view = FL_VIEW(reinterpret_cast<gpointer>(
+            static_cast<intptr_t>(flutterViewHandleOpt.value())));
+      }
+      webview_->SetHostView(window, fl_view);
     }
     fl_method_call_respond_success(method_call, nullptr, nullptr);
     return;

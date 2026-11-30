@@ -1,5 +1,18 @@
+## Unreleased
+
+- Add experimental, creation-only `useScriptMessageHandlerWithReply` for iOS 14+/macOS 11+, default OFF, with documented bounded capability selection and existing-transport fallback.
+- Add nullable `InAppWebViewSettings.consoleMessageLevels`: null preserves all levels, an empty list disables forwarding, and explicit levels match by identity.
+- Add a backward-compatible widget update hook; creation parameters stay immutable while layout and supported subscriptions can follow rebuilds.
+
 ## 1.4.0-beta.3
 
+- Documented Android background startup support and platform-specific prewarm settings, caching and deadlines.
+- Added `WebViewEnvironmentPrewarmResult` and the best-effort `PlatformWebViewEnvironment.prewarm` API (Windows; other implementations return `null`).
+- Added `JavaScriptHandlerJsonResult` so a JavaScript handler can return already-encoded JSON without decoding and re-encoding it on the UI isolate
+- Native JavaScript handler replies parse JSON as data, preserving `__proto__` keys and rejecting malformed JSON; modern Apple WebViews pass the text as an argument to avoid native quoting.
+- Added the Windows `ProcessFailedReason` values `NORMAL_EXIT`, `ABNORMAL_EXIT` and
+  `INTEGRITY_FAILURE` reported by newer WebView2 runtimes.
+- Documented process snapshot errors, nullable fields and older-runtime fallback for `WebViewEnvironment.getProcessInfos`.
 - Added `PlatformInAppWebViewController.setBackgroundColor` for Android.
 - Added `PlatformWebAuthenticationSession.additionalHeaderFields`.
 - Added the Windows `PERSISTENT_STORAGE` permission resource and safe handling

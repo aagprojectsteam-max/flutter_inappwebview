@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -51,7 +52,9 @@
 #include "../print_job/print_job_manager.h"
 #include "browser_process_gate.h"
 #include "in_app_webview.h"
+#include "native_focus.h"
 #include "in_app_webview_manager.h"
+#include "../types/one_shot_callback.h"
 
 namespace flutter_inappwebview_plugin
 {
@@ -66,6 +69,7 @@ namespace flutter_inappwebview_plugin
     settings(params.initialSettings), userContentController(std::make_unique<UserContentController>(this)),
     visibilityState_(hostWindowMinimized)
   {
+    if (settings) javaScriptOriginRules_.configure(settings->javaScriptHandlersOriginAllowList);
     if (failedAndLog(this->webViewController->get_CoreWebView2(webView.put()))) {
       std::cerr << "Cannot create CoreWebView2." << std::endl;
     }
@@ -99,12 +103,18 @@ namespace flutter_inappwebview_plugin
   void InAppWebView::createInAppWebViewEnv(const HWND parentWindow, const bool& willBeSurface, WebViewEnvironment* webViewEnvironment, const std::shared_ptr<InAppWebViewSettings> initialSettings, std::function<void(HRESULT errorCode,
     wil::com_ptr<ICoreWebView2Environment> webViewEnv,
     wil::com_ptr<ICoreWebView2Controller> webViewController,
-    wil::com_ptr<ICoreWebView2CompositionController> webViewCompositionController)> completionHandler)
+    wil::com_ptr<ICoreWebView2CompositionController> webViewCompositionController)> completionHandler,
+    std::shared_ptr<std::string> failureStage)
   {
-    auto callback = [parentWindow, willBeSurface, completionHandler, initialSettings](HRESULT result, wil::com_ptr<ICoreWebView2Environment> env) -> HRESULT
+    auto completion = std::make_shared<OneShotCallback<decltype(completionHandler)>>(std::move(completionHandler));
+    auto fail = [completion, failureStage](const char* stage, HRESULT hr)
+      {
+        completion->invokeWithFailureStage(failureStage, stage, hr, nullptr, nullptr, nullptr);
+      };
+    auto callback = [parentWindow, willBeSurface, completion, initialSettings, fail](HRESULT result, wil::com_ptr<ICoreWebView2Environment> env) -> HRESULT
       {
         if (failedAndLog(result) || !env) {
-          completionHandler(FAILED(result) ? result : E_FAIL, nullptr, nullptr, nullptr);
+          fail("CreateCoreWebView2EnvironmentWithOptions callback", FAILED(result) ? result : E_FAIL);
           return E_FAIL;
         }
 
@@ -120,13 +130,14 @@ namespace flutter_inappwebview_plugin
           failedLog(env->QueryInterface(IID_PPV_ARGS(&webViewEnv3)));
         }
         if (willBeSurface && (webViewEnv10 || webViewEnv3)) {
+          const bool usingOptions = webViewEnv10 && options;
           auto compositionCallback = Callback<ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler>(
-            [completionHandler, env](HRESULT result, wil::com_ptr<ICoreWebView2CompositionController> compositionController) -> HRESULT
+            [completion, fail, env, usingOptions](HRESULT result, wil::com_ptr<ICoreWebView2CompositionController> compositionController) -> HRESULT
             {
               wil::com_ptr<ICoreWebView2Controller3> webViewController = compositionController.try_query<ICoreWebView2Controller3>();
 
               if (failedAndLog(result) || !webViewController) {
-                completionHandler(FAILED(result) ? result : E_FAIL, nullptr, nullptr, nullptr);
+                fail(usingOptions ? "CreateCoreWebView2CompositionControllerWithOptions callback" : "CreateCoreWebView2CompositionController callback", FAILED(result) ? result : E_FAIL);
                 return E_FAIL;
               }
 
@@ -137,35 +148,36 @@ namespace flutter_inappwebview_plugin
                 webViewController3->put_RasterizationScale(1.0);
               }
 
-              completionHandler(S_OK, std::move(env), std::move(webViewController), std::move(compositionController));
+              completion->invoke(S_OK, std::move(env), std::move(webViewController), std::move(compositionController));
               return S_OK;
             });
           // A synchronous failure never invokes the callback — without this
           // report the MethodResult would never complete and Dart would hang.
-          HRESULT createHr = webViewEnv10 && options
+          HRESULT createHr = usingOptions
             ? webViewEnv10->CreateCoreWebView2CompositionControllerWithOptions(parentWindow, options.get(), compositionCallback.Get())
             : webViewEnv3->CreateCoreWebView2CompositionController(parentWindow, compositionCallback.Get());
           if (failedAndLog(createHr)) {
-            completionHandler(createHr, nullptr, nullptr, nullptr);
+            fail(usingOptions ? "CreateCoreWebView2CompositionControllerWithOptions" : "CreateCoreWebView2CompositionController", createHr);
           }
         }
         else {
+          const bool usingOptions = webViewEnv10 && options;
           auto controllerCallback = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-            [completionHandler, env](HRESULT result, wil::com_ptr<ICoreWebView2Controller> controller) -> HRESULT
+            [completion, fail, env, usingOptions](HRESULT result, wil::com_ptr<ICoreWebView2Controller> controller) -> HRESULT
             {
               if (failedAndLog(result) || !controller) {
-                completionHandler(FAILED(result) ? result : E_FAIL, nullptr, nullptr, nullptr);
+                fail(usingOptions ? "CreateCoreWebView2ControllerWithOptions callback" : "CreateCoreWebView2Controller callback", FAILED(result) ? result : E_FAIL);
                 return E_FAIL;
               }
 
-              completionHandler(S_OK, std::move(env), std::move(controller), nullptr);
+              completion->invoke(S_OK, std::move(env), std::move(controller), nullptr);
               return S_OK;
             });
-          HRESULT createHr = webViewEnv10 && options
+          HRESULT createHr = usingOptions
             ? webViewEnv10->CreateCoreWebView2ControllerWithOptions(parentWindow, options.get(), controllerCallback.Get())
             : env->CreateCoreWebView2Controller(parentWindow, controllerCallback.Get());
           if (failedAndLog(createHr)) {
-            completionHandler(createHr, nullptr, nullptr, nullptr);
+            fail(usingOptions ? "CreateCoreWebView2ControllerWithOptions" : "CreateCoreWebView2Controller", createHr);
           }
         }
         return S_OK;
@@ -182,7 +194,7 @@ namespace flutter_inappwebview_plugin
     }
 
     if (failedAndLog(hr)) {
-      completionHandler(hr, nullptr, nullptr, nullptr);
+      fail("CreateCoreWebView2EnvironmentWithOptions", hr);
     }
   }
 
@@ -267,14 +279,12 @@ namespace flutter_inappwebview_plugin
       }
     }
 
-    // required to make Runtime events work
-    failedLog(webView->CallDevToolsProtocolMethod(L"Runtime.enable", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-      {
-        failedLog(errorCode);
-        return S_OK;
-      }
-    ).Get()));
+    // Each enabled domain costs every page: Runtime serializes every console
+    // call, Fetch pauses every navigation. Enable them only for their users.
+    hasConsoleMessageListener_ = params.hasConsoleMessageListener;
+    if (hasConsoleMessageListener_) {
+      ensureRuntimeDomain();
+    }
 
     // required to make Page events work and to add User Scripts
     failedLog(webView->CallDevToolsProtocolMethod(L"Page.enable", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
@@ -285,23 +295,7 @@ namespace flutter_inappwebview_plugin
       }
     ).Get()));
 
-    // required to use Network domain
-    failedLog(webView->CallDevToolsProtocolMethod(L"Network.enable", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-      {
-        failedLog(errorCode);
-        return S_OK;
-      }
-    ).Get()));
-
-    // required to use Fetch domain and implement the shouldOverrideUrlLoading event correctly
-    failedLog(webView->CallDevToolsProtocolMethod(L"Fetch.enable", L"{\"patterns\": [{\"resourceType\": \"Document\", \"requestStage\": \"Request\"}]}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-      {
-        failedLog(errorCode);
-        return S_OK;
-      }
-    ).Get()));
+    setFetchDomainEnabled(settings->useShouldOverrideUrlLoading);
 
     failedLog(webView->CallDevToolsProtocolMethod(L"Page.getFrameTree", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
       [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
@@ -518,6 +512,7 @@ namespace flutter_inappwebview_plugin
         [this](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args)
         {
           isLoading_ = true;
+          ++mainDocumentGeneration_;
 
           if (!channelDelegate) {
             args->put_Cancel(false);
@@ -621,6 +616,8 @@ namespace flutter_inappwebview_plugin
       Callback<ICoreWebView2ContentLoadingEventHandler>(
         [this](ICoreWebView2* sender, ICoreWebView2ContentLoadingEventArgs* args)
         {
+          // ContentLoading follows a committed new document, not a same-document navigation.
+          pendingScripts_->cancelAll();
           if (channelDelegate) {
             wil::unique_cotaskmem_string uri;
             std::optional<std::string> url = SUCCEEDED(webView->get_Source(&uri)) ? wide_to_utf8(uri.get()) : std::optional<std::string>{};
@@ -749,50 +746,8 @@ namespace flutter_inappwebview_plugin
     ).Get(), nullptr);
     failedLog(add_WebMessageReceived_HResult);
 
-    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> consoleMessageReceiver;
-    if (succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Runtime.consoleAPICalled", &consoleMessageReceiver))) {
-      auto consoleMessageReceiver_add_DevToolsProtocolEventReceived_HResult = consoleMessageReceiver->add_DevToolsProtocolEventReceived(
-        Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-          [this](
-            ICoreWebView2* sender,
-            ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT
-          {
-
-            if (!channelDelegate) {
-              return S_OK;
-            }
-
-            wil::unique_cotaskmem_string json;
-            if (succeededOrLog(args->get_ParameterObjectAsJson(&json))) {
-              auto consoleMessageJson = nlohmann::json::parse(wide_to_utf8(json.get()));
-
-              auto level = consoleMessageJson.at("type").get<std::string>();
-              int64_t messageLevel = 1;
-              if (string_equals(level, "log")) {
-                messageLevel = 1;
-              }
-              else if (string_equals(level, "debug")) {
-                messageLevel = 0;
-              }
-              else if (string_equals(level, "error")) {
-                messageLevel = 3;
-              }
-              else if (string_equals(level, "info")) {
-                messageLevel = 1;
-              }
-              else if (string_equals(level, "warn")) {
-                messageLevel = 2;
-              }
-
-              auto consoleArgs = consoleMessageJson.at("args").get<std::vector<nlohmann::json>>();
-              auto message = join(functional_map(consoleArgs, [](const nlohmann::json& json) { return json.contains("value") ? json.at("value").dump() : (json.contains("description") ? json.at("description").dump() : json.dump()); }), std::string{ " " });
-              channelDelegate->onConsoleMessage(message, messageLevel);
-            }
-
-            return S_OK;
-          })
-        .Get(), nullptr);
-      failedLog(consoleMessageReceiver_add_DevToolsProtocolEventReceived_HResult);
+    if (hasConsoleMessageListener_) {
+      registerConsoleMessageReceiver();
     }
 
     auto add_NewWindowRequested_HResult = webView->add_NewWindowRequested(
@@ -981,7 +936,10 @@ namespace flutter_inappwebview_plugin
                     };
                   callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<CustomSchemeResponse> response)
                     {
-                      args->put_Response(response->toWebView2Response(webViewEnv));
+                      auto webViewResponse = response->toWebView2Response(webViewEnv);
+                      if (webViewResponse) {
+                        failedLog(args->put_Response(webViewResponse.get()));
+                      }
                       failedLog(deferral->Complete());
                       return false;
                     };
@@ -1013,7 +971,10 @@ namespace flutter_inappwebview_plugin
                 };
               callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<WebResourceResponse> response)
                 {
-                  args->put_Response(response->toWebView2Response(webViewEnv));
+                  auto webViewResponse = response->toWebView2Response(webViewEnv);
+                  if (webViewResponse) {
+                    failedLog(args->put_Response(webViewResponse.get()));
+                  }
                   failedLog(deferral->Complete());
                   return false;
                 };
@@ -1066,6 +1027,10 @@ namespace flutter_inappwebview_plugin
 
           COREWEBVIEW2_PROCESS_FAILED_KIND kind;
           if (succeededOrLog(args->get_ProcessFailedKind(&kind))) {
+            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+              pendingScripts_->cancelAll();
+            }
             if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
               invalidateBrowserProcessCache();
               auto didCrash = reason == COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
@@ -1087,13 +1052,14 @@ namespace flutter_inappwebview_plugin
             if (args2 && succeededOrLog(args2->get_FrameInfosForFailedProcess(&frameInfoCollection)) && frameInfoCollection && succeededOrLog(frameInfoCollection->GetIterator(&frameIterator))) {
               frameInfos = std::vector<std::shared_ptr<FrameInfo>>{};
               BOOL hasCurrent = FALSE;
-              while (SUCCEEDED(frameIterator->MoveNext(&hasCurrent)) && hasCurrent) {
+              while (SUCCEEDED(frameIterator->get_HasCurrent(&hasCurrent)) && hasCurrent) {
                 wil::com_ptr<ICoreWebView2FrameInfo> frameInfo;
                 if (SUCCEEDED(frameIterator->GetCurrent(&frameInfo))) {
                   frameInfos.value().push_back(std::move(FrameInfo::fromICoreWebView2FrameInfo(frameInfo)));
                 }
-                BOOL hasNext = FALSE;
-                failedLog(frameIterator->MoveNext(&hasNext));
+                if (failedAndLog(frameIterator->MoveNext(&hasCurrent))) {
+                  break;
+                }
               }
             }
 
@@ -2063,6 +2029,9 @@ namespace flutter_inappwebview_plugin
 
   std::optional<int64_t> InAppWebView::getMemoryUsageTargetLevel() const
   {
+    if (pendingMemoryTarget_.has_value()) {
+      return pendingMemoryTarget_;
+    }
     if (auto webView19 = webView.try_query<ICoreWebView2_19>()) {
       COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL level = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL;
       if (succeededOrLog(webView19->get_MemoryUsageTargetLevel(&level))) {
@@ -2072,11 +2041,11 @@ namespace flutter_inappwebview_plugin
     return std::nullopt;
   }
 
-  void InAppWebView::setMemoryUsageTargetLevel(const int64_t& level) const
+  void InAppWebView::setMemoryUsageTargetLevel(const int64_t& level)
   {
-    if (auto webView19 = webView.try_query<ICoreWebView2_19>()) {
-      failedLog(webView19->put_MemoryUsageTargetLevel(static_cast<COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL>(level)));
-    }
+    // Browser IPC like Resume: delivered through the same responsiveness gate.
+    pendingMemoryTarget_ = level;
+    applyPendingBrowserState();
   }
 
   void InAppWebView::getFavicon(const std::optional<std::string>& url, const std::optional<FaviconImageFormat>& faviconImageFormat,
@@ -2162,8 +2131,8 @@ namespace flutter_inappwebview_plugin
       wil::com_ptr<IStream> postDataStream = nullptr;
       if (urlRequest->body.has_value()) {
         auto postData = std::string(urlRequest->body->begin(), urlRequest->body->end());
-        postDataStream = SHCreateMemStream(
-          reinterpret_cast<const BYTE*>(postData.data()), static_cast<UINT>(postData.length()));
+        postDataStream.attach(SHCreateMemStream(
+          reinterpret_cast<const BYTE*>(postData.data()), static_cast<UINT>(postData.length())));
       }
       if (succeededOrLog(webViewEnv2->CreateWebResourceRequest(
         url.c_str(),
@@ -2371,123 +2340,156 @@ namespace flutter_inappwebview_plugin
   void InAppWebView::evaluateJavascript(const std::string& source, const std::shared_ptr<ContentWorld> contentWorld, const std::function<void(std::string)> completionHandler) const
   {
     if (!webView || !userContentController) {
-      if (completionHandler) {
-        completionHandler("null");
-      }
+      if (completionHandler) completionHandler("null");
       return;
     }
 
+    const auto requests = pendingScripts_;
+    const auto requestId = requests->add(completionHandler, "null");
+    const auto weakAlive = aliveToken();
+    const auto requestWebView = webView;
+    const auto self = this;
     userContentController->createContentWorld(contentWorld,
-      [=](const int& contextId)
+      [requests, requestId, weakAlive]() {
+        return !weakAlive.expired() && requests->contains(requestId);
+      },
+      [requests, requestId, weakAlive, requestWebView, source, self](const std::optional<int>& contextId)
       {
+        if (weakAlive.expired() || !requests->contains(requestId)) return;
+        if (!contextId) {
+          requests->complete(requestId, "null");
+          return;
+        }
         nlohmann::json parameters = {
           {"expression", source},
-          { "returnByValue", true }
+          {"returnByValue", true}
         };
+        if (*contextId >= 0) parameters["contextId"] = *contextId;
 
-        if (contextId >= 0) {
-          parameters["contextId"] = contextId;
-        }
-
-        auto hr = webView->CallDevToolsProtocolMethod(L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-          [this, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-          {
-            nlohmann::json result;
-            if (succeededOrLog(errorCode)) {
-              nlohmann::json json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson));
-              result = json["result"].contains("value") ? json["result"]["value"] : nlohmann::json{};
-              if (json.contains("exceptionDetails")) {
-                nlohmann::json exceptionDetails = json["exceptionDetails"];
-                auto errorMessage = exceptionDetails.contains("exception") && exceptionDetails["exception"].contains("value")
-                  ? exceptionDetails["exception"]["value"].dump() :
-                  (result["value"].is_null() ? exceptionDetails["text"].get<std::string>() : result["value"].dump());
-                result = nlohmann::json{};
-                debugLog(exceptionDetails.dump());
-                if (channelDelegate) {
-                  channelDelegate->onConsoleMessage(errorMessage, 3);
+        const auto hr = requestWebView->CallDevToolsProtocolMethod(
+          L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(),
+          Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [requests, requestId, weakAlive, self](HRESULT errorCode, LPCWSTR returnObjectAsJson) -> HRESULT
+            {
+              // A cancelled request must not parse a stale result or touch a replacement view.
+              if (!requests->contains(requestId)) return S_OK;
+              nlohmann::json value = nullptr;
+              if (succeededOrLog(errorCode) && returnObjectAsJson) {
+                const auto json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson), nullptr, false);
+                if (json.is_object()) {
+                  if (json.contains("result") && json["result"].is_object()) {
+                    const auto& result = json["result"];
+                    if (result.contains("value")) value = result["value"];
+                  }
+                  if (json.contains("exceptionDetails") && json["exceptionDetails"].is_object()) {
+                    const auto& details = json["exceptionDetails"];
+                    std::string message = details.value("text", std::string("JavaScript evaluation failed"));
+                    if (details.contains("exception") && details["exception"].is_object()) {
+                      const auto& exception = details["exception"];
+                      if (exception.contains("value")) message = exception["value"].dump();
+                    }
+                    value = nullptr;
+                    debugLog(details.dump());
+                    if (!weakAlive.expired() && self->channelDelegate) {
+                      self->channelDelegate->onConsoleMessage(message, 3);
+                    }
+                  }
                 }
               }
-            }
-            if (completionHandler) {
-              completionHandler(result.dump());
-            }
-            return S_OK;
-          }
-        ).Get());
-
-        if (failedAndLog(hr) && completionHandler) {
-          completionHandler("null");
-        }
+              requests->complete(requestId, value.dump());
+              return S_OK;
+            }).Get());
+        if (failedAndLog(hr)) requests->complete(requestId, "null");
       });
   }
 
   void InAppWebView::callAsyncJavaScript(const std::string& functionBody, const std::string& argumentsAsJson, const std::shared_ptr<ContentWorld> contentWorld, const std::function<void(std::string)> completionHandler) const
   {
+    const std::string cancelled = R"({"value":null,"error":"WebView JavaScript request cancelled"})";
     if (!webView || !userContentController) {
-      if (completionHandler) {
-        completionHandler("null");
-      }
+      if (completionHandler) completionHandler(cancelled);
       return;
     }
 
+    const auto requests = pendingScripts_;
+    const auto requestId = requests->add(completionHandler, cancelled);
+    const auto weakAlive = aliveToken();
+    const auto requestWebView = webView;
+    const auto self = this;
     userContentController->createContentWorld(contentWorld,
-      [=](const int& contextId)
+      [requests, requestId, weakAlive]() {
+        return !weakAlive.expired() && requests->contains(requestId);
+      },
+      [requests, requestId, weakAlive, requestWebView, functionBody, argumentsAsJson, self](const std::optional<int>& contextId)
       {
-        std::vector<std::string> functionArgumentNamesList;
-        std::vector<std::string> functionArgumentValuesList;
-
-        auto jsonVal = nlohmann::json::parse(argumentsAsJson);
-        for (auto const& [key, val] : jsonVal.items()) {
-          functionArgumentNamesList.push_back(key);
-          functionArgumentValuesList.push_back(val.dump());
+        if (weakAlive.expired() || !requests->contains(requestId)) return;
+        if (!contextId) {
+          requests->complete(requestId, R"({"value":null,"error":"JavaScript content world creation failed"})");
+          return;
+        }
+        const auto arguments = nlohmann::json::parse(argumentsAsJson, nullptr, false);
+        if (!arguments.is_object()) {
+          requests->complete(requestId, R"({"value":null,"error":"Invalid JavaScript arguments"})");
+          return;
+        }
+        std::vector<std::string> names;
+        std::vector<std::string> values;
+        names.reserve(arguments.size());
+        values.reserve(arguments.size());
+        for (const auto& [key, value] : arguments.items()) {
+          names.push_back(key);
+          values.push_back(value.dump());
         }
 
-        auto source = replace_all_copy(CALL_ASYNC_JAVASCRIPT_WRAPPER_JS, VAR_FUNCTION_ARGUMENT_NAMES, join(functionArgumentNamesList, ", "));
-        replace_all(source, VAR_FUNCTION_ARGUMENT_VALUES, join(functionArgumentValuesList, ", "));
+        auto source = replace_all_copy(CALL_ASYNC_JAVASCRIPT_WRAPPER_JS, VAR_FUNCTION_ARGUMENT_NAMES, join(names, ", "));
+        replace_all(source, VAR_FUNCTION_ARGUMENT_VALUES, join(values, ", "));
         replace_all(source, VAR_FUNCTION_BODY, functionBody);
 
         nlohmann::json parameters = {
           {"expression", source},
           {"awaitPromise", true},
-          { "returnByValue", true }
+          {"returnByValue", true}
         };
+        if (*contextId >= 0) parameters["contextId"] = *contextId;
 
-        if (contextId >= 0) {
-          parameters["contextId"] = contextId;
-        }
-
-        auto hr = webView->CallDevToolsProtocolMethod(L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-          [this, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-          {
-            nlohmann::json result = {
-              {"value", nlohmann::json{}},
-              {"error", nlohmann::json{}}
-            };
-            if (succeededOrLog(errorCode)) {
-              nlohmann::json json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson));
-              result["value"] = json["result"].contains("value") ? json["result"]["value"] : nlohmann::json{};
-              if (json.contains("exceptionDetails")) {
-                nlohmann::json exceptionDetails = json["exceptionDetails"];
-                auto errorMessage = exceptionDetails.contains("exception") && exceptionDetails["exception"].contains("value")
-                  ? exceptionDetails["exception"]["value"].dump() :
-                  (result["value"].is_null() ? exceptionDetails["text"].get<std::string>() : result["value"].dump());
-                result["value"] = nlohmann::json{};
-                result["error"] = errorMessage;
-                debugLog(exceptionDetails.dump());
-                if (channelDelegate) {
-                  channelDelegate->onConsoleMessage(errorMessage, 3);
+        const auto hr = requestWebView->CallDevToolsProtocolMethod(
+          L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(),
+          Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [requests, requestId, weakAlive, self](HRESULT errorCode, LPCWSTR returnObjectAsJson) -> HRESULT
+            {
+              if (!requests->contains(requestId)) return S_OK;
+              nlohmann::json result = {{"value", nullptr}, {"error", nullptr}};
+              if (succeededOrLog(errorCode) && returnObjectAsJson) {
+                const auto json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson), nullptr, false);
+                if (json.is_object()) {
+                  if (json.contains("result") && json["result"].is_object()) {
+                    const auto& value = json["result"];
+                    if (value.contains("value")) result["value"] = value["value"];
+                  }
+                  if (json.contains("exceptionDetails") && json["exceptionDetails"].is_object()) {
+                    const auto& details = json["exceptionDetails"];
+                    std::string message = details.value("text", std::string("JavaScript evaluation failed"));
+                    if (details.contains("exception") && details["exception"].is_object()) {
+                      const auto& exception = details["exception"];
+                      if (exception.contains("value")) message = exception["value"].dump();
+                    }
+                    result["value"] = nullptr;
+                    result["error"] = message;
+                    debugLog(details.dump());
+                    if (!weakAlive.expired() && self->channelDelegate) {
+                      self->channelDelegate->onConsoleMessage(message, 3);
+                    }
+                  }
                 }
               }
-            }
-            if (completionHandler) {
-              completionHandler(result.dump());
-            }
-            return S_OK;
-          }
-        ).Get());
-
-        if (failedAndLog(hr) && completionHandler) {
-          completionHandler("null");
+              else {
+                result["error"] = "JavaScript execution failed";
+              }
+              requests->complete(requestId, result.dump());
+              return S_OK;
+            }).Get());
+        if (failedAndLog(hr)) {
+          requests->complete(requestId, R"({"value":null,"error":"JavaScript request failed"})");
         }
       });
   }
@@ -3165,7 +3167,130 @@ namespace flutter_inappwebview_plugin
       }
     }
 
+    if (settings->useShouldOverrideUrlLoading != newSettings->useShouldOverrideUrlLoading) {
+      setFetchDomainEnabled(newSettings->useShouldOverrideUrlLoading);
+    }
+
     settings = newSettings;
+    if (settings) javaScriptOriginRules_.configure(settings->javaScriptHandlersOriginAllowList);
+  }
+
+  void InAppWebView::registerConsoleMessageReceiver()
+  {
+    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> consoleMessageReceiver;
+    if (consoleReceiverRegistered_ || !webView) {
+      return;
+    }
+    consoleReceiverRegistered_ = true;
+    if (succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Runtime.consoleAPICalled", &consoleMessageReceiver))) {
+      auto consoleMessageReceiver_add_DevToolsProtocolEventReceived_HResult = consoleMessageReceiver->add_DevToolsProtocolEventReceived(
+        Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+          [this](
+            ICoreWebView2* sender,
+            ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT
+          {
+
+            if (!channelDelegate || !hasConsoleMessageListener_) {
+              return S_OK;
+            }
+            if (settings->consoleMessageLevels && settings->consoleMessageLevels->empty()) return S_OK;
+
+            wil::unique_cotaskmem_string json;
+            if (succeededOrLog(args->get_ParameterObjectAsJson(&json))) {
+              auto consoleMessageJson = nlohmann::json::parse(wide_to_utf8(json.get()));
+
+              auto level = consoleMessageJson.at("type").get<std::string>();
+              int64_t messageLevel = 1;
+              if (string_equals(level, "log")) {
+                messageLevel = 1;
+              }
+              else if (string_equals(level, "debug")) {
+                messageLevel = 0;
+              }
+              else if (string_equals(level, "error")) {
+                messageLevel = 3;
+              }
+              else if (string_equals(level, "info")) {
+                messageLevel = 1;
+              }
+              else if (string_equals(level, "warn")) {
+                messageLevel = 2;
+              }
+
+              if (!acceptsConsoleMessage(messageLevel)) return S_OK;
+              auto consoleArgs = consoleMessageJson.at("args").get<std::vector<nlohmann::json>>();
+              auto message = join(functional_map(consoleArgs, [](const nlohmann::json& json) { return json.contains("value") ? json.at("value").dump() : (json.contains("description") ? json.at("description").dump() : json.dump()); }), std::string{ " " });
+              channelDelegate->onConsoleMessage(message, messageLevel);
+            }
+
+            return S_OK;
+          })
+        .Get(), nullptr);
+      failedLog(consoleMessageReceiver_add_DevToolsProtocolEventReceived_HResult);
+    }
+  }
+
+  bool InAppWebView::acceptsConsoleMessage(int64_t level) const
+  {
+    return hasConsoleMessageListener_ && (!settings->consoleMessageLevels ||
+      std::find(settings->consoleMessageLevels->begin(), settings->consoleMessageLevels->end(), level) != settings->consoleMessageLevels->end());
+  }
+
+  void InAppWebView::setHasConsoleMessageListener(const bool hasListener)
+  {
+    hasConsoleMessageListener_ = hasListener;
+    if (hasListener) {
+      ensureRuntimeDomain();
+      registerConsoleMessageReceiver();
+    }
+    else if (channelDelegate) {
+      channelDelegate->clearConsoleMessages();
+    }
+  }
+
+  void InAppWebView::callDevToolsDomainMethod(const wchar_t* method, const wchar_t* parametersAsJson) const
+  {
+    if (!webView) {
+      return;
+    }
+    failedLog(webView->CallDevToolsProtocolMethod(method, parametersAsJson, Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+      [](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+      {
+        failedLog(errorCode);
+        return S_OK;
+      }
+    ).Get()));
+  }
+
+  void InAppWebView::ensureRuntimeDomain() const
+  {
+    if (!runtimeDomainEnabled_) {
+      runtimeDomainEnabled_ = true;
+      callDevToolsDomainMethod(L"Runtime.enable", L"{}");
+    }
+  }
+
+  void InAppWebView::ensureNetworkDomain() const
+  {
+    // Network.enable makes the renderer keep copies of response bodies.
+    if (!networkDomainEnabled_) {
+      networkDomainEnabled_ = true;
+      callDevToolsDomainMethod(L"Network.enable", L"{}");
+    }
+  }
+
+  void InAppWebView::setFetchDomainEnabled(const bool enabled) const
+  {
+    // The app's own Fetch.enable carries its patterns; do not replace or end it.
+    if (appEnabledFetch_) {
+      return;
+    }
+    if (enabled) {
+      callDevToolsDomainMethod(L"Fetch.enable", L"{\"patterns\": [{\"resourceType\": \"Document\", \"requestStage\": \"Request\"}]}");
+    }
+    else {
+      callDevToolsDomainMethod(L"Fetch.disable", L"{}");
+    }
   }
 
   flutter::EncodableValue InAppWebView::getSettings() const
@@ -3195,6 +3320,25 @@ namespace flutter_inappwebview_plugin
       return;
     }
 
+    if (methodName == "Network.enable") {
+      networkDomainEnabled_ = true;
+    }
+    else if (methodName == "Network.disable") {
+      networkDomainEnabled_ = false;
+    }
+    else if (methodName.rfind("Network.", 0) == 0) {
+      ensureNetworkDomain();
+    }
+    else if (methodName == "Runtime.enable") {
+      runtimeDomainEnabled_ = true;
+    }
+    else if (methodName == "Fetch.enable") {
+      appEnabledFetch_ = true;
+    }
+    else if (methodName == "Fetch.disable") {
+      appEnabledFetch_ = false;
+    }
+
     auto hr = webView->CallDevToolsProtocolMethod(
       utf8_to_wide(methodName).c_str(),
       !parametersAsJson.has_value() || parametersAsJson.value().empty() ? L"{}" : utf8_to_wide(parametersAsJson.value()).c_str(),
@@ -3218,6 +3362,14 @@ namespace flutter_inappwebview_plugin
   {
     if (map_contains(devToolsProtocolEventListener_, eventName)) {
       return;
+    }
+
+    // A domain reports its events only once enabled.
+    if (eventName.rfind("Network.", 0) == 0) {
+      ensureNetworkDomain();
+    }
+    else if (eventName.rfind("Runtime.", 0) == 0) {
+      ensureRuntimeDomain();
     }
 
     wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> eventReceiver;
@@ -3261,6 +3413,52 @@ namespace flutter_inappwebview_plugin
   {
     constexpr UINT kBrowserProbeTimeoutMs = 50;
     constexpr UINT kBrowserStateRetryIntervalMs = 250;
+    constexpr UINT kLifecycleCompletionTimeoutMs = 5000;
+
+    struct LifecycleDeadline
+    {
+      ULONGLONG started;
+      std::function<void()> callback;
+    };
+    // SetTimer belongs to the calling platform thread. A queued WM_TIMER can
+    // survive KillTimer and its id can be reused, so check the new deadline's
+    // monotonic start time before running it. Remove its callback before
+    // invocation so completion can safely dispose or start another request.
+    thread_local std::map<UINT_PTR, LifecycleDeadline> gLifecycleDeadlines;
+
+    void CALLBACK LifecycleDeadlineProc(HWND, UINT, UINT_PTR timerId, DWORD)
+    {
+      const auto it = gLifecycleDeadlines.find(timerId);
+      if (it == gLifecycleDeadlines.end()) {
+        // A stale message may now refer to another component's reused id.
+        return;
+      }
+      if (GetTickCount64() - it->second.started < kLifecycleCompletionTimeoutMs) {
+        return;
+      }
+      auto callback = std::move(it->second.callback);
+      gLifecycleDeadlines.erase(it);
+      KillTimer(nullptr, timerId);
+      callback();
+    }
+
+    UINT_PTR startLifecycleDeadlineTimer(std::function<void()> callback)
+    {
+      const auto started = GetTickCount64();
+      const auto timerId = SetTimer(nullptr, 0, kLifecycleCompletionTimeoutMs,
+        LifecycleDeadlineProc);
+      if (timerId) {
+        gLifecycleDeadlines.emplace(timerId,
+          LifecycleDeadline{ started, std::move(callback) });
+      }
+      return timerId;
+    }
+
+    void clearLifecycleDeadlineTimer(UINT_PTR timerId)
+    {
+      gLifecycleDeadlines.erase(timerId);
+      KillTimer(nullptr, timerId);
+    }
 
     // Probe-window and retry-timer bookkeeping, keyed by browser process id.
     // Platform-thread only, like every other call into this file.
@@ -3343,7 +3541,12 @@ namespace flutter_inappwebview_plugin
           gGateTimerPids.erase(it->second);
           gGateRetryTimers.erase(it);
         },
-        kBrowserStateRetryIntervalMs);
+        kBrowserStateRetryIntervalMs,
+        [](const unsigned long pid)
+        {
+          // Chromium owns this HWND; only forget our borrowed handle.
+          gBrowserProbeWindows.erase(pid);
+        });
       return gate;
     }
 
@@ -3351,11 +3554,17 @@ namespace flutter_inappwebview_plugin
     {
       const auto it = gGateTimerPids.find(timerId);
       if (it == gGateTimerPids.end()) {
-        KillTimer(nullptr, timerId);
+        // A queued WM_TIMER can outlive cancellation and its id may have
+        // been reused by another component. We no longer own that timer.
         return;
       }
-      for (const auto waiter : browserGate().takeWaitersIfResponsive(it->second)) {
-        static_cast<InAppWebView*>(waiter)->applyPendingBrowserState();
+      // Draining cancels the timer and invalidates the iterator above.
+      const auto pid = it->second;
+      for (const auto waiter : browserGate().takeWaitersIfResponsive(pid)) {
+        // Applying an earlier waiter may close or move another view.
+        if (browserGate().owns(pid, waiter)) {
+          static_cast<InAppWebView*>(waiter)->applyPendingBrowserState();
+        }
       }
     }
   }
@@ -3377,72 +3586,251 @@ namespace flutter_inappwebview_plugin
       browserGate().invalidate(browserProcessId_);
       gBrowserProbeWindows.erase(browserProcessId_);
     }
+    browserGate().releaseOwner(this);
     browserProcessId_ = 0;
   }
 
   void InAppWebView::applyPendingBrowserState()
   {
+    if (!webViewController) {
+      lifecycleState_.failPending({ WebViewLifecycleStatus::unavailable });
+      clearLifecycleDeadline();
+      browserGate().removeWaiter(this);
+      return;
+    }
     if (webViewController &&
-      (visibilityState_.needsApply() || pendingResume_ || pendingSuspend_)) {
+      (visibilityState_.needsApply() || lifecycleState_.needsApply() ||
+        pendingMemoryTarget_.has_value() ||
+        (pendingParentMoved_ && visibilityState_.shouldBeVisible()))) {
       const auto browserPid = cachedBrowserProcessId();
       if (browserPid && !browserGate().tryAcquire(browserPid, this)) {
         return;
       }
-      if (pendingResume_) {
-        pendingResume_ = false;
+      const bool resuming = lifecycleState_.needsResume();
+      WebViewLifecycleState::OperationPtr resumeOperation;
+      HRESULT resumeResult = S_OK;
+      if (resuming) {
+        resumeOperation = lifecycleState_.beginResume();
         wil::com_ptr<ICoreWebView2_3> webView3;
-        if (webView && SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView3)))) {
-          failedLog(webView3->Resume());
+        resumeResult = webView ? webView->QueryInterface(IID_PPV_ARGS(&webView3)) : E_POINTER;
+        if (SUCCEEDED(resumeResult)) {
+          resumeResult = webView3->Resume();
+        }
+        failedLog(resumeResult);
+      }
+      if (pendingMemoryTarget_.has_value()) {
+        const auto level = pendingMemoryTarget_.value();
+        pendingMemoryTarget_.reset();
+        if (auto webView19 = webView.try_query<ICoreWebView2_19>()) {
+          failedLog(webView19->put_MemoryUsageTargetLevel(
+            static_cast<COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL>(level)));
         }
       }
       if (visibilityState_.needsApply()) {
-        if (succeededOrLog(webViewController->put_IsVisible(
-          visibilityState_.shouldBeVisible() ? TRUE : FALSE))) {
+        const auto visibilityResult = webViewController->put_IsVisible(
+          visibilityState_.shouldBeVisible() ? TRUE : FALSE);
+        if (succeededOrLog(visibilityResult)) {
           visibilityState_.markApplied();
         }
         else {
-          pendingSuspend_ = false;
+          lifecycleState_.failPending({ WebViewLifecycleStatus::nativeError,
+            static_cast<std::int32_t>(visibilityResult) });
         }
       }
-      if (pendingSuspend_) {
-        pendingSuspend_ = false;
+      if (resuming) {
+        lifecycleState_.resumeCompleted(resumeOperation,
+          { SUCCEEDED(resumeResult) ? WebViewLifecycleStatus::succeeded :
+            WebViewLifecycleStatus::nativeError,
+            static_cast<std::int32_t>(resumeResult) });
+      }
+      // A hidden WebView keeps the move until it is shown again.
+      if (pendingParentMoved_ && visibilityState_.shouldBeVisible()) {
+        pendingParentMoved_ = false;
+        failedLog(webViewController->NotifyParentWindowPositionChanged());
+      }
+      if (lifecycleState_.needsSuspend()) {
         if (!visibilityState_.shouldBeVisible() && !visibilityState_.needsApply()) {
+          const auto operation = lifecycleState_.beginSuspend();
           wil::com_ptr<ICoreWebView2_3> webView3;
-          if (webView && SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView3)))) {
-            failedLog(webView3->TrySuspend(Callback<ICoreWebView2TrySuspendCompletedHandler>(
-              [this](HRESULT errorCode, BOOL isSuccessful) -> HRESULT
+          const auto queryResult = webView ? webView->QueryInterface(IID_PPV_ARGS(&webView3)) : E_POINTER;
+          if (SUCCEEDED(queryResult)) {
+            const auto weak = aliveToken();
+            const auto suspendResult = webView3->TrySuspend(Callback<ICoreWebView2TrySuspendCompletedHandler>(
+              [this, weak, operation](HRESULT errorCode, BOOL isSuccessful) -> HRESULT
               {
+                if (weak.expired()) {
+                  return S_OK;
+                }
                 failedLog(errorCode);
+                lifecycleState_.suspendCompleted(operation,
+                  WebViewLifecycleResult::suspendResult(
+                    static_cast<std::int32_t>(errorCode), isSuccessful != FALSE));
+                // A newer pause waits behind this native operation. A late
+                // success after resume requires a corrective Resume instead.
+                if (!weak.expired()) {
+                  applyPendingBrowserState();
+                }
                 return S_OK;
               })
-              .Get()));
+              .Get());
+            if (FAILED(suspendResult)) {
+              failedLog(suspendResult);
+              lifecycleState_.suspendCompleted(operation,
+                WebViewLifecycleResult::suspendResult(
+                  static_cast<std::int32_t>(suspendResult), false));
+            }
+          }
+          else {
+            lifecycleState_.suspendCompleted(operation,
+              { WebViewLifecycleStatus::unavailable,
+                static_cast<std::int32_t>(queryResult) });
           }
         }
       }
     }
+    if (!lifecycleState_.hasPendingCompletion()) {
+      clearLifecycleDeadline();
+    }
     browserGate().removeWaiter(this);
+  }
+
+  void InAppWebView::notifyVisibilityChanged(const bool wasVisible)
+  {
+    syncHostWindowVisibility();
+    const bool visible = visibilityState_.shouldBeVisible();
+    if (visible != wasVisible && visibilityChangedCallback_) {
+      visibilityChangedCallback_(visible);
+    }
+  }
+
+  void InAppWebView::setHostWindow(const HWND hostWindow)
+  {
+    hostWindow_ = hostWindow;
+    // Its own drop target would bypass the file guard of WebViewDropTarget.
+    if (auto controller4 = webViewController.try_query<ICoreWebView2Controller4>()) {
+      failedLog(controller4->put_AllowExternalDrop(FALSE));
+    }
+    applyHostWindowClip();
+    syncHostWindowVisibility();
+  }
+
+  void InAppWebView::setHostWindowHidden(const bool hidden)
+  {
+    hostWindowHidden_ = hidden;
+    syncHostWindowVisibility();
+  }
+
+  void InAppWebView::setHostWindowClip(std::vector<RECT> rects)
+  {
+    hostWindowClip_ = std::move(rects);
+    applyHostWindowClip();
+  }
+
+  void InAppWebView::applyHostWindowClip()
+  {
+    if (!hostWindow_) {
+      return;
+    }
+    if (hostWindowClip_.empty()) {
+      SetWindowRgn(hostWindow_, nullptr, TRUE);
+      return;
+    }
+    // Larger than any window: the region then survives resizes unchanged.
+    const HRGN region = CreateRectRgn(0, 0, 0x7FFF, 0x7FFF);
+    if (!region) {
+      return;
+    }
+    for (const auto& rect : hostWindowClip_) {
+      if (const HRGN hole = CreateRectRgnIndirect(&rect)) {
+        CombineRgn(region, region, hole, RGN_DIFF);
+        DeleteObject(hole);
+      }
+    }
+    // On success the system owns the region.
+    if (!SetWindowRgn(hostWindow_, region, TRUE)) {
+      DeleteObject(region);
+    }
+  }
+
+  void InAppWebView::syncHostWindowVisibility()
+  {
+    if (!hostWindow_) {
+      return;
+    }
+    const bool show = visibilityState_.shouldBeVisible() && !hostWindowHidden_ &&
+                      hostWindowPlaced_ && surfaceSize_.cx > 0 &&
+                      surfaceSize_.cy > 0;
+    if (!show) {
+      // A hidden window keeps the keyboard focus; hand it back to Flutter.
+      const HWND focused = GetFocus();
+      if (focused == hostWindow_ || IsChild(hostWindow_, focused)) {
+        SetFocus(GetParent(hostWindow_));
+      }
+    }
+    ShowWindow(hostWindow_, show ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
 
   void InAppWebView::setHostWindowMinimized(const bool minimized)
   {
+    const bool wasVisible = visibilityState_.shouldBeVisible();
     visibilityState_.setHostWindowMinimized(minimized);
     applyPendingBrowserState();
+    notifyVisibilityChanged(wasVisible);
   }
 
-  void InAppWebView::pause()
+  void InAppWebView::startLifecycleDeadline()
   {
+    clearLifecycleDeadline();
+    if (!lifecycleState_.hasPendingCompletion()) {
+      return;
+    }
+    const auto weak = aliveToken();
+    const auto operation = lifecycleState_.current();
+    // Includes time spent waiting at the browser-process gate. Do not keep a
+    // MethodResult (or an application awaiting it) alive forever if WebView2
+    // stops answering. All completion and timeout paths run on the UI thread.
+    lifecycleDeadlineTimer_ = startLifecycleDeadlineTimer([this, weak, operation]() {
+      if (weak.expired()) {
+        return;
+      }
+      lifecycleDeadlineTimer_ = 0;
+      if (lifecycleState_.isCurrent(operation)) {
+        browserGate().removeWaiter(this);
+        lifecycleState_.failPending({ WebViewLifecycleStatus::timedOut });
+      }
+    });
+    if (!lifecycleDeadlineTimer_) {
+      lifecycleState_.failPending({ WebViewLifecycleStatus::nativeError,
+        static_cast<std::int32_t>(E_FAIL) });
+    }
+  }
+
+  void InAppWebView::clearLifecycleDeadline()
+  {
+    if (lifecycleDeadlineTimer_) {
+      clearLifecycleDeadlineTimer(lifecycleDeadlineTimer_);
+      lifecycleDeadlineTimer_ = 0;
+    }
+  }
+
+  void InAppWebView::pause(WebViewLifecycleState::Completion completionHandler)
+  {
+    const bool wasVisible = visibilityState_.shouldBeVisible();
     visibilityState_.setPaused(true);
-    pendingResume_ = false;
-    pendingSuspend_ = true;
+    lifecycleState_.request(true, std::move(completionHandler));
+    startLifecycleDeadline();
     applyPendingBrowserState();
+    notifyVisibilityChanged(wasVisible);
   }
 
-  void InAppWebView::resume()
+  void InAppWebView::resume(WebViewLifecycleState::Completion completionHandler)
   {
+    const bool wasVisible = visibilityState_.shouldBeVisible();
     visibilityState_.setPaused(false);
-    pendingSuspend_ = false;
-    pendingResume_ = true;
+    lifecycleState_.request(false, std::move(completionHandler));
+    startLifecycleDeadline();
     applyPendingBrowserState();
+    notifyVisibilityChanged(wasVisible);
   }
 
 
@@ -3460,6 +3848,7 @@ namespace flutter_inappwebview_plugin
       {"origin", url.value()}
     };
 
+    ensureNetworkDomain();
     auto hr = webView->CallDevToolsProtocolMethod(L"Network.getCertificate", utf8_to_wide(parameters.dump()).c_str(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
       [this, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
       {
@@ -3868,10 +4257,32 @@ namespace flutter_inappwebview_plugin
       return;
     }
 
+    if (hostWindow_ && width > 0 && height > 0) {
+      scaleFactor_ = scale_factor;
+      const SIZE size = { static_cast<LONG>(width * scale_factor),
+                          static_cast<LONG>(height * scale_factor) };
+      if (size.cx != surfaceSize_.cx || size.cy != surfaceSize_.cy) {
+        surfaceSize_ = size;
+        ::SetWindowPos(hostWindow_, nullptr, 0, 0, size.cx, size.cy,
+                       SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
+        failedLog(webViewController->put_Bounds({ 0, 0, size.cx, size.cy }));
+      }
+      syncHostWindowVisibility();
+      return;
+    }
+
     if (surface_ && width > 0 && height > 0) {
       scaleFactor_ = scale_factor;
       auto scaled_width = width * scale_factor;
       auto scaled_height = height * scale_factor;
+
+      // Each call costs browser IPC and a capture frame pool rebuild.
+      if (surfaceSize_.cx == static_cast<LONG>(scaled_width) &&
+        surfaceSize_.cy == static_cast<LONG>(scaled_height) &&
+        surfaceScaleFactor_ == scale_factor) {
+        return;
+      }
+      surfaceScaleFactor_ = scale_factor;
 
       RECT bounds;
       bounds.left = 0;
@@ -3907,6 +4318,7 @@ namespace flutter_inappwebview_plugin
     scaleFactor_ = scale_factor;
     auto scaled_x = static_cast<int>(x * scale_factor);
     auto scaled_y = static_cast<int>(y * scale_factor);
+    const bool moved = widgetOffset_.x != scaled_x || widgetOffset_.y != scaled_y;
     widgetOffset_ = { scaled_x, scaled_y };
 
     HWND webViewHWnd;
@@ -3920,6 +4332,21 @@ namespace flutter_inappwebview_plugin
         0, 0,
         SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    if (moved) {
+      notifyParentWindowMoved();
+    }
+    if (hostWindow_ && !hostWindowPlaced_) {
+      hostWindowPlaced_ = true;
+      syncHostWindowVisibility();
+    }
+  }
+
+  void InAppWebView::notifyParentWindowMoved()
+  {
+    // Popups such as <select> and the IME window are placed from a cached
+    // parent position; a moved ancestor must be reported explicitly.
+    pendingParentMoved_ = true;
+    applyPendingBrowserState();
   }
 
   void InAppWebView::setCursorPos(double x, double y)
@@ -4013,6 +4440,24 @@ namespace flutter_inappwebview_plugin
       failedLog(webViewController->MoveFocus(
         COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC));
     }
+  }
+
+  bool InAppWebView::hasNativeFocus() const
+  {
+    return focusIsInsideHost(hostWindow(), GetFocus());
+  }
+
+  bool InAppWebView::requestFocusIfNeeded()
+  {
+    // A MoveFocus that lands after a click toggles the clicked element's
+    // focus off again (upstream #2736). A click forwarded by SendMouseInput
+    // sets the Win32 focus before the call returns, on this same thread, so
+    // the check cannot miss one that was already delivered.
+    if (!webViewController || hasNativeFocus()) {
+      return false;
+    }
+    requestFocus();
+    return true;
   }
 
   void InAppWebView::clearFocus()
@@ -4171,19 +4616,80 @@ namespace flutter_inappwebview_plugin
     }
     visibilityState_.markApplied();
 
-    // The Flutter view may detach while surface creation is still in flight.
-    if (plugin && plugin->registrar) {
-      if (auto* const view = plugin->registrar->GetView()) {
-        WebViewDropTarget::RegisterWebView(view->GetNativeWindow(), this);
-      }
+    // The host is a child of the requesting Flutter view; the view may have
+    // been destroyed while surface creation was still in flight.
+    if (const auto flutterViewHwnd = GetParent(parentWindow)) {
+      WebViewDropTarget::RegisterWebView(flutterViewHwnd, this);
     }
 
     return true;
   }
 
+  HWND InAppWebView::hostWindow() const
+  {
+    HWND host = nullptr;
+    if (!webViewController || FAILED(webViewController->get_ParentWindow(&host))) {
+      return nullptr;
+    }
+    return host;
+  }
+
+  HWND InAppWebView::topLevelWindow() const
+  {
+    const auto host = hostWindow();
+    return host ? GetAncestor(host, GA_ROOT) : nullptr;
+  }
+
+  void InAppWebView::reparent(HWND flutterViewHwnd)
+  {
+    const auto host = hostWindow();
+    if (!host || !flutterViewHwnd || !webViewController) {
+      return;
+    }
+    if (GetParent(host) != flutterViewHwnd) {
+      WebViewDropTarget::UnregisterWebView(this);
+      ::SetParent(host, flutterViewHwnd);
+      ::SetWindowPos(host, nullptr, widgetOffset_.x, widgetOffset_.y, 0, 0,
+        SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+      notifyParentWindowMoved();
+      if (webViewCompositionController) {
+        WebViewDropTarget::RegisterWebView(flutterViewHwnd, this);
+      }
+    }
+    setHostWindowMinimized(IsIconic(GetAncestor(flutterViewHwnd, GA_ROOT)) != FALSE);
+  }
+
+  void InAppWebView::park(HWND parkingHwnd)
+  {
+    const auto host = hostWindow();
+    if (!host || !parkingHwnd || !webViewController) {
+      return;
+    }
+    WebViewDropTarget::UnregisterWebView(this);
+    ::SetParent(host, parkingHwnd);
+    setHostWindowMinimized(true);
+  }
+
   bool InAppWebView::isSslError(const COREWEBVIEW2_WEB_ERROR_STATUS& webErrorStatus)
   {
     return webErrorStatus >= COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT && webErrorStatus <= COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID;
+  }
+
+  void InAppWebView::settleJavaScriptHandler(const int64_t callHandlerID, const uint64_t documentGeneration, const std::string& resultJson, const std::optional<std::string>& error) const
+  {
+    const auto bridgeName = JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME();
+    // A web message goes to whatever top document is loaded now, and may pass a
+    // script still queued in CDP. A suspended page gets it only once resumed.
+    if (webView && visibilityState_.shouldBeVisible() &&
+      documentGeneration == mainDocumentGeneration_ && pendingScripts_->count() == 0) {
+      const auto message = error.has_value()
+        ? JavaScriptBridgeMessage::rejection(bridgeName, callHandlerID, error.value())
+        : JavaScriptBridgeMessage::resolution(bridgeName, callHandlerID, resultJson);
+      if (SUCCEEDED(webView->PostWebMessageAsJson(utf8_to_wide(message).c_str()))) {
+        return;
+      }
+    }
+    evaluateJavascript(JavaScriptBridgeMessage::settleScript(bridgeName, callHandlerID, resultJson, error), ContentWorld::page(), nullptr);
   }
 
   HRESULT InAppWebView::onCallJsHandler(const bool& isMainFrame, ICoreWebView2WebMessageReceivedEventArgs* args)
@@ -4192,15 +4698,27 @@ namespace flutter_inappwebview_plugin
       return S_OK;
     }
 
-    wil::unique_cotaskmem_string json;
-    if (succeededOrLog(args->get_WebMessageAsJson(&json))) {
-      nlohmann::basic_json<> message;
-      try {
-        message = nlohmann::json::parse(wide_to_utf8(json.get()));
+    nlohmann::basic_json<> message;
+    // The bridge posts a string so that its arguments are parsed once, by Dart.
+    std::optional<std::string> rawArgs;
+    wil::unique_cotaskmem_string rawMessage;
+    if (SUCCEEDED(args->TryGetWebMessageAsString(&rawMessage)) && rawMessage) {
+      if (auto call = JavaScriptBridgeMessage::parseCall(wide_to_utf8(rawMessage.get()))) {
+        message = std::move(call->header);
+        rawArgs = std::move(call->argsJson);
       }
-      catch (nlohmann::json::parse_error& ex) {
-        debugLog("Error parsing JSON message of callHandler method: " + std::string(ex.what()));
-        return S_OK;
+    }
+
+    wil::unique_cotaskmem_string json;
+    if (rawArgs.has_value() || succeededOrLog(args->get_WebMessageAsJson(&json))) {
+      if (!rawArgs.has_value()) {
+        try {
+          message = nlohmann::json::parse(wide_to_utf8(json.get()));
+        }
+        catch (nlohmann::json::parse_error& ex) {
+          debugLog("Error parsing JSON message of callHandler method: " + std::string(ex.what()));
+          return S_OK;
+        }
       }
 
       if (message.is_object() && message.contains("name") && message.at("name").is_string() && message.contains("body") && message.at("body").is_object()) {
@@ -4218,7 +4736,8 @@ namespace flutter_inappwebview_plugin
           auto callHandlerID = body.contains("_callHandlerID") && body.at("_callHandlerID").is_number_integer() ? body.at("_callHandlerID").get<int64_t>() : 0;
           auto origin = body.contains("origin") && body.at("origin").is_string() ? body.at("origin").get<std::string>() : "";
           auto requestUrl = body.contains("requestUrl") && body.at("requestUrl").is_string() ? body.at("requestUrl").get<std::string>() : "";
-          auto handlerArgs = body.contains("args") && body.at("args").is_string() ? body.at("args").get<std::string>() : "";
+          auto handlerArgs = rawArgs.has_value() ? std::move(rawArgs.value())
+            : body.contains("args") && body.at("args").is_string() ? body.at("args").get<std::string>() : "";
 
           wil::unique_cotaskmem_string sourceUrl;
           if (succeededOrLog(args->get_Source(&sourceUrl))) {
@@ -4231,12 +4750,10 @@ namespace flutter_inappwebview_plugin
             return S_OK;
           }
 
-          auto resolveInternalHandler = [this, callHandlerID]()
+          const auto documentGeneration = mainDocumentGeneration_;
+          auto resolveInternalHandler = [this, callHandlerID, documentGeneration]()
             {
-              evaluateJavascript("if (window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "] != null) { \
-                      window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "].resolve(null); \
-                      delete window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "]; \
-                    }", ContentWorld::page(), nullptr);
+              settleJavaScriptHandler(callHandlerID, documentGeneration, "null", std::nullopt);
             };
 
           if (handlerName == "onWebMessagePortMessageReceived") {
@@ -4355,19 +4872,8 @@ namespace flutter_inappwebview_plugin
             return S_OK;
           }
 
-          bool isOriginAllowed = false;
-          if (settings->javaScriptHandlersOriginAllowList.has_value()) {
-            for (auto& allowedOrigin : settings->javaScriptHandlersOriginAllowList.value()) {
-              if (std::regex_match(origin, std::regex(allowedOrigin))) {
-                isOriginAllowed = true;
-                break;
-              }
-            }
-          }
-          else {
-            // origin is by default allowed if the allow list is null
-            isOriginAllowed = true;
-          }
+           // Evaluate the origin against precompiled policy without allocating regexes.
+           const bool isOriginAllowed = javaScriptOriginRules_.allows(origin);
           if (!isOriginAllowed) {
             debugLog("Bridge access attempt from an origin not allowed: " + origin);
             return S_OK;
@@ -4397,27 +4903,16 @@ namespace flutter_inappwebview_plugin
 
           auto callback = std::make_unique<WebViewChannelDelegate::CallJsHandlerCallback>();
           callback->owner = aliveToken();
-          callback->defaultBehaviour = [this, callHandlerID](const std::optional<const flutter::EncodableValue*> response)
+          callback->defaultBehaviour = [this, callHandlerID, documentGeneration](const std::optional<const flutter::EncodableValue*> response)
             {
-              std::string json = "null";
-              if (response.has_value() && !response.value()->IsNull()) {
-                json = std::get<std::string>(*(response.value()));
-              }
-
-              evaluateJavascript("if (window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "] != null) { \
-                      window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "].resolve(" + json + "); \
-                      delete window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "]; \
-                    }", ContentWorld::page(), nullptr);
+              const std::string* json = response.has_value() ? std::get_if<std::string>(response.value()) : nullptr;
+              settleJavaScriptHandler(callHandlerID, documentGeneration, json ? *json : "null", std::nullopt);
             };
-          callback->error = [this, callHandlerID](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+          callback->error = [this, callHandlerID, documentGeneration](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
             {
               auto errorMessage = error_code + ", " + error_message;
               debugLog(errorMessage);
-
-              evaluateJavascript("if (window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "] != null) { \
-                      window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "].reject(new Error('" + replace_all_copy(errorMessage, "\'", "\\'") + "')); \
-                      delete window." + JavaScriptBridgeJS::get_JAVASCRIPT_BRIDGE_NAME() + "[" + std::to_string(callHandlerID) + "]; \
-                    }", ContentWorld::page(), nullptr);
+              settleJavaScriptHandler(callHandlerID, documentGeneration, "null", errorMessage);
             };
 
           auto data = std::make_unique<JavaScriptHandlerFunctionData>(origin, requestUrl, isMainFrame, handlerArgs);
@@ -4438,20 +4933,29 @@ namespace flutter_inappwebview_plugin
     // Expire before tearing anything down: a Dart reply arriving from here on
     // must find a dead token and drop the call.
     aliveToken_.reset();
-    browserGate().removeWaiter(this);
+    pendingScripts_->cancelAll();
+    clearLifecycleDeadline();
+    lifecycleState_.dispose();
+    browserGate().releaseOwner(this);
     WebViewDropTarget::UnregisterWebView(this);
     userContentController = nullptr;
     if (webView) {
       failedLog(webView->Stop());
     }
     HWND parentWindow = nullptr;
-    if (webViewCompositionController && webViewController && succeededOrLog(webViewController->get_ParentWindow(&parentWindow))) {
-      // if it's an InAppWebView (so webViewCompositionController will be not a nullptr!),
-      // then destroy the Window created with it
-      DestroyWindow(parentWindow);
+    if (webViewCompositionController && webViewController) {
+      failedLog(webViewController->get_ParentWindow(&parentWindow));
     }
     if (webViewController) {
       failedLog(webViewController->Close());
+    }
+    // Close before destroying the parent: otherwise WebView2 closes itself inside
+    // DestroyWindow and can block the UI thread for seconds.
+    if (parentWindow) {
+      DestroyWindow(parentWindow);
+    }
+    if (hostWindow_) {
+      DestroyWindow(hostWindow_);
     }
     for (auto& [channelId, channel] : webMessageChannels_) {
       if (channel) {

@@ -1,61 +1,32 @@
 #include "texture_bridge_gpu.h"
 
-#include <d3dcompiler.h>
-
 #include <cassert>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
+#include "frame_compare_cs.h"
+#include "shared_texture_surface_pool.h"
+#include "surface_pool_slot.h"
 #include "util/direct3d11.interop.h"
 
 namespace flutter_inappwebview_plugin
 {
   namespace
   {
-    // Writes 1 into a raw buffer if any pixel of |a| differs from |b|. Both
-    // textures are B8G8R8A8_UNORM of the same size; unorm loads of equal bytes
-    // yield equal floats, so the comparison is exact.
-    constexpr char kCompareShader[] = R"hlsl(
-Texture2D<float4> a : register(t0);
-Texture2D<float4> b : register(t1);
-RWByteAddressBuffer result : register(u0);
-
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-  uint width, height;
-  a.GetDimensions(width, height);
-  if (id.x >= width || id.y >= height) {
-    return;
-  }
-  if (any(a.Load(int3(id.xy, 0)) != b.Load(int3(id.xy, 0)))) {
-    result.Store(0, 1u);
-  }
-}
-)hlsl";
-
-    typedef HRESULT(WINAPI* D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR,
-      const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT,
-      ID3DBlob**, ID3DBlob**);
-
     constexpr UINT kCompareResultBytes = 16;
-    constexpr size_t kSurfacePoolSize = 2;
+    // Longest wait for the comparison result before the frame is published
+    // unseen; 99% of results arrive sooner (fork measurements).
+    constexpr auto kCompareWait = std::chrono::microseconds(1000);
   }
 
-  struct TextureBridgeGpu::SurfacePool {
-    struct Surface {
-      winrt::com_ptr<ID3D11Texture2D> texture;
-      HANDLE shared_handle = nullptr;
-      bool is_leased = false;
-    };
-
-    std::mutex mutex;
-    Size size = { 0, 0 };
-    std::vector<Surface> surfaces;
-    size_t published_surface = 0;
-    bool has_published_surface = false;
+  struct TextureBridgeGpu::SurfacePool : SharedTextureSurfacePool {
+    using SharedTextureSurfacePool::SharedTextureSurfacePool;
   };
 
   struct TextureBridgeGpu::FrameLease {
@@ -64,50 +35,65 @@ void main(uint3 id : SV_DispatchThreadID) {
     FlutterDesktopGpuSurfaceDescriptor descriptor = {};
   };
 
+  struct TextureBridgeGpu::ComparerResources {
+    winrt::com_ptr<ID3D11ComputeShader> shader;
+    winrt::com_ptr<ID3D11Buffer> result;
+    winrt::com_ptr<ID3D11UnorderedAccessView> result_uav;
+    winrt::com_ptr<ID3D11Buffer> staging;
+  };
+
   TextureBridgeGpu::TextureBridgeGpu(
     GraphicsContext* graphics_context,
     ABI::Windows::UI::Composition::IVisual* visual)
     : TextureBridge(graphics_context, visual)
   {
-    if (!InitComparer()) {
+    // Runs on the platform thread; creating the compare resources can block
+    // inside the GPU driver for seconds, so it happens on a worker.
+    winrt::com_ptr<ID3D11Device> device;
+    device.copy_from(graphics_context_->d3d_device());
+    try {
+      comparer_build_.emplace([device](ComparerResources& resources) {
+        if (!InitComparer(device.get(), resources)) {
+          std::cerr << "WebView frame compare unavailable; every captured "
+            "frame is forwarded to Flutter." << std::endl;
+        }
+      });
+    }
+    catch (const std::exception&) {
+      comparer_build_.reset();
       std::cerr << "WebView frame compare unavailable; every captured frame "
         "is forwarded to Flutter." << std::endl;
     }
   }
 
-  bool TextureBridgeGpu::InitComparer()
+  TextureBridgeGpu::~TextureBridgeGpu()
   {
-    auto device = graphics_context_->d3d_device();
+    // Cancel the owner-thread timer and capture before derived members die.
+    Stop();
+  }
+
+  void TextureBridgeGpu::TakeBuiltComparer()
+  {
+    ComparerResources resources;
+    if (!comparer_build_->tryTake(resources)) {
+      return;
+    }
+    compare_shader_ = std::move(resources.shader);
+    compare_result_ = std::move(resources.result);
+    compare_result_uav_ = std::move(resources.result_uav);
+    compare_staging_ = std::move(resources.staging);
+    comparer_build_.reset();
+  }
+
+  bool TextureBridgeGpu::InitComparer(ID3D11Device* device,
+    ComparerResources& out)
+  {
     if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
       return false;
     }
 
-    // d3dcompiler_47.dll ships with Windows 8.1 and later. Loaded on demand so
-    // the plugin has no link-time dependency on it.
-    const HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
-    if (!compiler) {
-      return false;
-    }
-    const auto compile = reinterpret_cast<D3DCompileFn>(
-      GetProcAddress(compiler, "D3DCompile"));
-    winrt::com_ptr<ID3DBlob> code;
-    winrt::com_ptr<ID3DBlob> errors;
-    const HRESULT compiled = compile
-      ? compile(kCompareShader, sizeof(kCompareShader) - 1, "frame_compare",
-        nullptr, nullptr, "main", "cs_5_0", 0, 0, code.put(), errors.put())
-      : E_FAIL;
-    FreeLibrary(compiler);
-    if (FAILED(compiled) || !code) {
-      if (errors) {
-        std::cerr << "frame compare shader: ";
-        std::cerr.write(static_cast<const char*>(errors->GetBufferPointer()),
-          static_cast<std::streamsize>(errors->GetBufferSize()));
-        std::cerr << std::endl;
-      }
-      return false;
-    }
-    if (FAILED(device->CreateComputeShader(code->GetBufferPointer(),
-      code->GetBufferSize(), nullptr, compare_shader_.put()))) {
+    if (FAILED(device->CreateComputeShader(kFrameCompareCs,
+      sizeof(kFrameCompareCs), nullptr, out.shader.put()))) {
       return false;
     }
 
@@ -117,8 +103,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     result_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     result_desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     if (FAILED(device->CreateBuffer(&result_desc, nullptr,
-      compare_result_.put()))) {
-      compare_shader_ = nullptr;
+      out.result.put()))) {
+      out.shader = nullptr;
       return false;
     }
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
@@ -127,9 +113,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     uav_desc.Buffer.FirstElement = 0;
     uav_desc.Buffer.NumElements = kCompareResultBytes / 4;
     uav_desc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    if (FAILED(device->CreateUnorderedAccessView(compare_result_.get(),
-      &uav_desc, compare_result_uav_.put()))) {
-      compare_shader_ = nullptr;
+    if (FAILED(device->CreateUnorderedAccessView(out.result.get(),
+      &uav_desc, out.result_uav.put()))) {
+      out.shader = nullptr;
       return false;
     }
     D3D11_BUFFER_DESC staging_desc = {};
@@ -137,8 +123,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     staging_desc.Usage = D3D11_USAGE_STAGING;
     staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(device->CreateBuffer(&staging_desc, nullptr,
-      compare_staging_.put()))) {
-      compare_shader_ = nullptr;
+      out.staging.put()))) {
+      out.shader = nullptr;
       return false;
     }
     return true;
@@ -153,16 +139,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     auto device = graphics_context_->d3d_device();
     auto context = graphics_context_->d3d_device_context();
 
-    winrt::com_ptr<ID3D11ShaderResourceView> view_a;
-    winrt::com_ptr<ID3D11ShaderResourceView> view_b;
-    if (FAILED(device->CreateShaderResourceView(a, nullptr, view_a.put())) ||
-      FAILED(device->CreateShaderResourceView(b, nullptr, view_b.put()))) {
+    if ((!incoming_view_ && FAILED(device->CreateShaderResourceView(a, nullptr,
+        incoming_view_.put()))) ||
+      (!reference_view_ && FAILED(device->CreateShaderResourceView(b, nullptr,
+        reference_view_.put())))) {
       return true;
     }
 
     const UINT zeros[4] = { 0, 0, 0, 0 };
     context->ClearUnorderedAccessViewUint(compare_result_uav_.get(), zeros);
-    ID3D11ShaderResourceView* views[2] = { view_a.get(), view_b.get() };
+    ID3D11ShaderResourceView* views[2] = {
+      incoming_view_.get(), reference_view_.get() };
     ID3D11UnorderedAccessView* uavs[1] = { compare_result_uav_.get() };
     context->CSSetShader(compare_shader_.get(), nullptr, 0);
     context->CSSetShaderResources(0, 2, views);
@@ -174,13 +161,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     context->CSSetUnorderedAccessViews(0, 1, no_uavs, nullptr);
     context->CSSetShader(nullptr, nullptr, 0);
 
-    // Never block the capture dispatcher waiting for the GPU. When the flag
-    // is not ready, fail open and forward the frame, which is the previous
-    // behaviour and preserves correctness under GPU pressure.
+    // The commands must be submitted, or the result is never ready. A result
+    // that is late fails open: the frame is forwarded as changed.
     context->CopyResource(compare_staging_.get(), compare_result_.get());
+    context->Flush();
     D3D11_MAPPED_SUBRESOURCE mapped;
-    if (FAILED(context->Map(compare_staging_.get(), 0, D3D11_MAP_READ,
-      D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped))) {
+    const auto deadline = std::chrono::steady_clock::now() + kCompareWait;
+    HRESULT mapped_hr;
+    while ((mapped_hr = context->Map(compare_staging_.get(), 0, D3D11_MAP_READ,
+      D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) == DXGI_ERROR_WAS_STILL_DRAWING &&
+      std::chrono::steady_clock::now() < deadline) {
+      YieldProcessor();
+    }
+    if (FAILED(mapped_hr)) {
       return true;
     }
     const bool differ = *static_cast<const uint32_t*>(mapped.pData) != 0;
@@ -196,48 +189,55 @@ void main(uint3 id : SV_DispatchThreadID) {
     const bool reference_created = !reference_ ||
       reference_size_.width != desc.Width ||
       reference_size_.height != desc.Height;
-    if (!EnsureSurfacePool(desc.Width, desc.Height) ||
-      (compare_shader_ && !EnsureReference(desc.Width, desc.Height))) {
+    if (!EnsureSurfacePool(desc.Width, desc.Height)) {
       return false;
     }
-    // Several WebViews share one immediate context, and with the free-threaded
-    // frame pool their frames arrive on different threads.
+    // Several WebViews share one immediate context.
     const std::lock_guard<std::mutex> context_lock(
       graphics_context_->device_context_mutex());
     auto context = graphics_context_->d3d_device_context();
+
+    if (comparer_build_) {
+      TakeBuiltComparer();
+    }
 
     std::shared_ptr<SurfacePool> pool = surface_pool_;
     size_t writable_surface;
     {
       const std::lock_guard<std::mutex> pool_lock(pool->mutex);
-      writable_surface = pool->surfaces.size();
-      for (size_t i = 0; i < pool->surfaces.size(); ++i) {
-        if (!pool->surfaces[i].is_leased) {
-          writable_surface = i;
-          break;
-        }
-      }
+      writable_surface = FindWritableSurface(pool->surfaces,
+        pool->has_published_surface, pool->published_surface);
     }
-    // Flutter is still using every shared texture. Keep the reference frame
-    // unchanged so the next capture can publish the newest frame once a
-    // buffer is released.
+    // Keep the reference unchanged when only published or leased slots remain,
+    // so the next capture can retry after Flutter releases a buffer.
     if (writable_surface == pool->surfaces.size()) {
       return false;
     }
 
+    if (compare_shader_ && !EnsureReference(desc.Width, desc.Height)) {
+      return false;
+    }
+    if (reference_created) {
+      compare_gate_.reset();
+    }
     bool changed = true;
-    if (compare_shader_ && EnsureIncoming(desc.Width, desc.Height)) {
+    if (compare_shader_ && !reference_created && compare_gate_.shouldCompare() &&
+      EnsureIncoming(desc.Width, desc.Height)) {
       context->CopyResource(incoming_.get(), frame.get());
-      changed = !reference_created && FramesDiffer(incoming_.get(),
-        reference_.get(), desc.Width, desc.Height);
+      changed = FramesDiffer(incoming_.get(), reference_.get(), desc.Width,
+        desc.Height);
+      compare_gate_.recordResult(changed);
       if (changed) {
-        context->CopyResource(reference_.get(), incoming_.get());
         context->CopyResource(pool->surfaces[writable_surface].texture.get(),
           incoming_.get());
+        // Both textures share one description: the new frame becomes the
+        // reference without a copy, and the old reference is overwritten next.
+        std::swap(reference_, incoming_);
+        std::swap(reference_view_, incoming_view_);
       }
     }
     else {
-      // First frame, or no compare available.
+      // First frame, a paused compare, or no compare available.
       if (compare_shader_) {
         context->CopyResource(reference_.get(), frame.get());
       }
@@ -257,40 +257,17 @@ void main(uint3 id : SV_DispatchThreadID) {
   {
     if (surface_pool_ && surface_pool_->size.width == width &&
       surface_pool_->size.height == height) {
-      return true;
+      return surface_pool_->EnsureTextures(graphics_context_->d3d_device());
     }
-    D3D11_TEXTURE2D_DESC dstDesc = {};
-    dstDesc.ArraySize = 1;
-    dstDesc.MipLevels = 1;
-    dstDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    dstDesc.CPUAccessFlags = 0;
-    dstDesc.Format = static_cast<DXGI_FORMAT>(kPixelFormat);
-    dstDesc.Width = width;
-    dstDesc.Height = height;
-    dstDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-    dstDesc.SampleDesc.Count = 1;
-    dstDesc.SampleDesc.Quality = 0;
-    dstDesc.Usage = D3D11_USAGE_DEFAULT;
-
-    auto pool = std::make_shared<SurfacePool>();
-    pool->size = { width, height };
-    pool->surfaces.resize(kSurfacePoolSize);
-    for (auto& surface : pool->surfaces) {
-      if (FAILED(graphics_context_->d3d_device()->CreateTexture2D(
-        &dstDesc, nullptr, surface.texture.put()))) {
-        std::cerr << "Creating intermediate texture failed" << std::endl;
-        return false;
-      }
-      winrt::com_ptr<IDXGIResource> dxgi_surface;
-      surface.texture.try_as(dxgi_surface);
-      assert(dxgi_surface);
-      if (FAILED(dxgi_surface->GetSharedHandle(&surface.shared_handle)) ||
-        !surface.shared_handle) {
-        std::cerr << "Creating shared texture handle failed" << std::endl;
-        return false;
-      }
+    auto pool = std::make_shared<SurfacePool>(width, height);
+    if (!pool->EnsureTextures(graphics_context_->d3d_device())) {
+      std::cerr << "Creating intermediate shared textures failed" << std::endl;
+      return false;
     }
-    surface_pool_ = std::move(pool);
+    {
+      const std::lock_guard<std::mutex> lock(surface_pool_mutex_);
+      surface_pool_.swap(pool);
+    }
     return true;
   }
 
@@ -310,6 +287,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     reference_ = nullptr;
+    reference_view_ = nullptr;
     reference_size_ = { 0, 0 };
     if (FAILED(graphics_context_->d3d_device()->CreateTexture2D(
       &desc, nullptr, reference_.put()))) {
@@ -336,6 +314,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     incoming_ = nullptr;
+    incoming_view_ = nullptr;
     incoming_size_ = { 0, 0 };
     if (FAILED(graphics_context_->d3d_device()->CreateTexture2D(
       &desc, nullptr, incoming_.put()))) {
@@ -348,11 +327,15 @@ void main(uint3 id : SV_DispatchThreadID) {
   const FlutterDesktopGpuSurfaceDescriptor*
     TextureBridgeGpu::GetSurfaceDescriptor(size_t, size_t)
   {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (!is_running_ || !surface_pool_) {
+    // Not |mutex_|: capture holds it while it waits for the frame comparison.
+    std::shared_ptr<SurfacePool> pool;
+    {
+      const std::lock_guard<std::mutex> lock(surface_pool_mutex_);
+      pool = surface_pool_;
+    }
+    if (!pool) {
       return nullptr;
     }
-    auto pool = surface_pool_;
     const std::lock_guard<std::mutex> pool_lock(pool->mutex);
     if (!pool->has_published_surface ||
       pool->surfaces[pool->published_surface].is_leased) {
@@ -384,15 +367,36 @@ void main(uint3 id : SV_DispatchThreadID) {
     lease->pool->surfaces[lease->surface_index].is_leased = false;
   }
 
+  void TextureBridgeGpu::OnCaptureSuspended()
+  {
+    // |surface_pool_| keeps the last frame on screen; the compare textures
+    // are rebuilt on resume and its first frame is always published.
+    reference_ = nullptr;
+    reference_view_ = nullptr;
+    reference_size_ = { 0, 0 };
+    incoming_ = nullptr;
+    incoming_view_ = nullptr;
+    incoming_size_ = { 0, 0 };
+  }
+
+  bool TextureBridgeGpu::TrimHiddenResources(
+    std::vector<winrt::com_ptr<ID3D11Texture2D>>& retired)
+  {
+    return surface_pool_ && surface_pool_->DetachUnusedTextures(retired);
+  }
+
   void TextureBridgeGpu::StopInternal()
   {
     TextureBridge::StopInternal();
     // Outstanding Flutter leases retain the old pool until their release
     // callbacks run; a resumed capture creates a new pool.
-    surface_pool_.reset();
-    reference_ = nullptr;
-    reference_size_ = { 0, 0 };
-    incoming_ = nullptr;
-    incoming_size_ = { 0, 0 };
+    std::shared_ptr<SurfacePool> retired_pool;
+    {
+      const std::lock_guard<std::mutex> lock(surface_pool_mutex_);
+      retired_pool.swap(surface_pool_);
+    }
+    // Pool destruction may call into the driver. Keep it outside the mutex
+    // used by GetSurfaceDescriptor, including during resize and Stop.
+    OnCaptureSuspended();
   }
 }

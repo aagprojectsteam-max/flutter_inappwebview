@@ -1,14 +1,22 @@
 import 'package:flutter/services.dart';
-import 'dart:async';
-import 'dart:ui';
 
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'dart:ui';
+import 'dart:ui' as ui show Image, instantiateImageCodec;
+
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+
 import '../platform_util.dart';
 import '_static_channel.dart';
 import 'webview_creation_failure.dart';
+import 'webview_render_mode.dart';
 
 const Map<String, SystemMouseCursor> _cursors = {
   'none': SystemMouseCursors.none,
@@ -134,9 +142,18 @@ String? _requestedUrlOf(dynamic arguments) {
 /// Controls a WebView and provides streams for various change events.
 class CustomPlatformViewController
     extends ValueNotifier<CustomFlutterViewControllerValue> {
-  Completer<void> _creatingCompleter = Completer<void>();
+  final Completer<void> _creatingCompleter = Completer<void>();
+  bool _initializeRequested = false;
+  Future<void>? _disposeFuture;
   int _textureId = 0;
   bool _isDisposed = false;
+  bool _disposeRequested = false;
+  WindowsWebViewRenderMode _renderMode = WindowsWebViewRenderMode.composition;
+
+  /// The rendering path, including the legacy composition compatibility default.
+  ///
+  /// Use the creation-details callback to obtain a verified native observation.
+  WindowsWebViewRenderMode get renderMode => _renderMode;
 
   Future<void> get ready => _creatingCompleter.future;
 
@@ -154,19 +171,48 @@ class CustomPlatformViewController
     : super(CustomFlutterViewControllerValue.uninitialized());
 
   /// Initializes the underlying platform view.
+  ///
+  /// [flutterViewId] is the [FlutterView] that hosts the widget; the native
+  /// host window is parented under it. Null means the implicit view.
   Future<void> initialize({
     Function(int id)? onPlatformViewCreated,
+    ValueChanged<WindowsWebViewCreationDetails>? onPlatformViewCreationDetails,
     Key? creationKey,
     dynamic arguments,
+    int? flutterViewId,
   }) async {
-    if (_isDisposed) {
+    if (_isDisposed || _disposeRequested) {
       return;
     }
+    if (_initializeRequested) return _creatingCompleter.future;
+    _initializeRequested = true;
+    if (flutterViewId != null && arguments is Map) {
+      arguments = <dynamic, dynamic>{
+        ...arguments,
+        'flutterViewId': flutterViewId,
+      };
+    }
+    late final WindowsWebViewCreationResult created;
     try {
-      _textureId = (await _pluginChannel.invokeMethod<int>(
-        'createInAppWebView',
-        arguments,
-      ))!;
+      created = WindowsWebViewCreationResult.fromNative(
+        await _pluginChannel.invokeMethod<Object?>(
+          'createInAppWebView',
+          arguments,
+        ),
+      );
+      _textureId = created.id;
+      _renderMode = created.renderMode;
+      final fallbackStage = created.fallbackStage;
+      if (fallbackStage != null) {
+        WindowsWebViewHwndFallbacks.report(
+          WindowsWebViewHwndFallback(
+            stage: fallbackStage,
+            hresult: created.fallbackHresult,
+            requestedUrl: _requestedUrlOf(arguments),
+            creationKey: creationKey,
+          ),
+        );
+      }
     } catch (error, stackTrace) {
       // No native view exists; release waiters and prevent channel calls.
       _isDisposed = true;
@@ -208,18 +254,36 @@ class CustomPlatformViewController
 
     _creatingCompleter.complete();
 
-    onPlatformViewCreated?.call(_textureId);
+    if (!_disposeRequested) {
+      onPlatformViewCreationDetails?.call(created.creationDetails!);
+      // The details callback may synchronously dispose its owner.
+      if (!_disposeRequested) onPlatformViewCreated?.call(_textureId);
+    }
   }
 
   @override
-  Future<void> dispose() async {
+  Future<void> dispose() {
+    _disposeRequested = true;
+    return _disposeFuture ??= _dispose().then((_) {
+      super.dispose();
+    });
+  }
+
+  Future<void> _dispose() async {
+    if (!_initializeRequested) {
+      _isDisposed = true;
+      _creatingCompleter.complete();
+    }
     await _creatingCompleter.future;
+    _cursorTimer?.cancel();
     if (!_isDisposed) {
+      if (_renderMode == WindowsWebViewRenderMode.hwnd) {
+        await _setHostWindowHidden(true);
+      }
       _isDisposed = true;
       await _eventStreamSubscription?.cancel();
       await _pluginChannel.invokeMethod('dispose', {"id": _textureId});
     }
-    super.dispose();
   }
 
   /// Limits the number of frames per second to the given value.
@@ -238,6 +302,36 @@ class CustomPlatformViewController
     }
     assert(value.isInitialized);
     return _methodChannel.invokeMethod('requestFocus');
+  }
+
+  /// Like [requestFocus], but skips MoveFocus while the WebView2 input window
+  /// already holds the Win32 keyboard focus — e.g. after the user clicked into
+  /// the page. Returns whether MoveFocus was sent.
+  ///
+  /// Unlike `document.hasFocus()`, the native check is not fooled by a WebView
+  /// that was hidden and shown again: the page then reports focus while the
+  /// keyboard focus stays on the host window.
+  Future<bool> requestFocusIfNeeded() async {
+    if (_isDisposed) {
+      return false;
+    }
+    assert(value.isInitialized);
+    return await _methodChannel.invokeMethod<bool>('requestFocusIfNeeded') ??
+        false;
+  }
+
+  /// Moves the native host window under the [FlutterView] [viewId], after the
+  /// widget was reparented into another view.
+  Future<void> setFlutterViewId(int viewId) async {
+    await _creatingCompleter.future;
+    return _setFlutterViewId(viewId);
+  }
+
+  Future<void> _setFlutterViewId(int viewId) async {
+    if (_isDisposed) {
+      return;
+    }
+    return _methodChannel.invokeMethod('setFlutterViewId', viewId);
   }
 
   /// Clears focus from the active element inside the WebView2 control.
@@ -261,6 +355,7 @@ class CustomPlatformViewController
       return;
     }
     assert(value.isInitialized);
+    _flushCursorPos();
     return _methodChannel.invokeMethod('setPointerUpdate', [
       pointer,
       kind.index,
@@ -271,16 +366,48 @@ class CustomPlatformViewController
     ]);
   }
 
+  // A fast mouse reports up to ~1000 moves a second; each is a channel call
+  // plus browser IPC. Moves inside one interval collapse into the last one.
+  static const _cursorInterval = Duration(milliseconds: 8);
+  Offset? _pendingCursorPos;
+  Timer? _cursorTimer;
+
   /// Moves the virtual cursor to [position].
   Future<void> _setCursorPos(Offset position) async {
     if (_isDisposed) {
       return;
     }
     assert(value.isInitialized);
-    return _methodChannel.invokeMethod('setCursorPos', [
-      position.dx,
-      position.dy,
-    ]);
+    if (_cursorTimer != null) {
+      _pendingCursorPos = position;
+      return;
+    }
+    _sendCursorPos(position);
+    _cursorTimer = Timer(_cursorInterval, _onCursorInterval);
+  }
+
+  void _onCursorInterval() {
+    _cursorTimer = null;
+    final pending = _pendingCursorPos;
+    if (pending != null) {
+      _pendingCursorPos = null;
+      _setCursorPos(pending);
+    }
+  }
+
+  /// Sends a move still waiting for its interval, so that a click, wheel or
+  /// touch lands where the pointer is now: native uses the last position.
+  void _flushCursorPos() {
+    final pending = _pendingCursorPos;
+    if (pending == null || _isDisposed) {
+      return;
+    }
+    _pendingCursorPos = null;
+    _sendCursorPos(pending);
+  }
+
+  void _sendCursorPos(Offset position) {
+    _methodChannel.invokeMethod('setCursorPos', [position.dx, position.dy]);
   }
 
   /// Indicates whether the specified [button] is currently down.
@@ -292,6 +419,7 @@ class CustomPlatformViewController
       return;
     }
     assert(value.isInitialized);
+    _flushCursorPos();
     return _methodChannel.invokeMethod('setPointerButton', <String, dynamic>{
       'kind': kind.index,
       'button': button.index,
@@ -304,6 +432,7 @@ class CustomPlatformViewController
       return;
     }
     assert(value.isInitialized);
+    _flushCursorPos();
     return _methodChannel.invokeMethod('setScrollDelta', [dx, dy]);
   }
 
@@ -318,6 +447,36 @@ class CustomPlatformViewController
       size.height,
       scaleFactor,
     ]);
+  }
+
+  /// Hides or shows the native window of [WindowsWebViewRenderMode.hwnd].
+  Future<void> _setHostWindowHidden(bool hidden) async {
+    if (_isDisposed) {
+      return;
+    }
+    assert(value.isInitialized);
+    return _methodChannel.invokeMethod('setHostWindowHidden', hidden);
+  }
+
+  /// Cuts the HWND-mode window out at [rects]: physical pixels of the window,
+  /// four values (left, top, right, bottom) per rect.
+  Future<void> _setHostWindowClip(Int32List rects) async {
+    if (_isDisposed) {
+      return;
+    }
+    assert(value.isInitialized);
+    return _methodChannel.invokeMethod('setHostWindowClip', rects);
+  }
+
+  /// A JPEG of the page, or null when WebView2 did not capture it.
+  Future<Uint8List?> _captureHostWindowPreview() async {
+    if (_isDisposed) {
+      return null;
+    }
+    final data = await _methodChannel.invokeMethod<String>(
+      'captureHostWindowPreview',
+    );
+    return data == null ? null : base64Decode(data);
   }
 
   /// Sets the surface size to the provided [size].
@@ -351,6 +510,13 @@ class CustomPlatformView extends StatefulWidget {
 
   final Function(int id)? onPlatformViewCreated;
 
+  /// Supplies the native observation before [onPlatformViewCreated].
+  ///
+  /// It is not delivered for a failed or abandoned creation. The existing
+  /// integer callback remains unchanged.
+  final ValueChanged<WindowsWebViewCreationDetails>?
+  onPlatformViewCreationDetails;
+
   /// The caller-supplied key that identifies this creation attempt.
   ///
   /// It is carried on [WindowsWebViewCreationFailure] so listeners on the
@@ -361,6 +527,7 @@ class CustomPlatformView extends StatefulWidget {
   const CustomPlatformView({
     this.creationParams,
     this.onPlatformViewCreated,
+    this.onPlatformViewCreationDetails,
     this.creationKey,
     this.scaleFactor,
     this.filterQuality = FilterQuality.none,
@@ -371,7 +538,10 @@ class CustomPlatformView extends StatefulWidget {
 }
 
 class _CustomPlatformViewState extends State<CustomPlatformView>
-    with PlatformUtilListener, SingleTickerProviderStateMixin {
+    with
+        PlatformUtilListener,
+        SingleTickerProviderStateMixin,
+        WidgetsBindingObserver {
   final GlobalKey _key = GlobalKey();
   final _downButtons = <int, PointerButton>{};
 
@@ -408,6 +578,29 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
 
   MouseCursor _cursor = SystemMouseCursors.basic;
 
+  bool _surfaceSizeReportScheduled = false;
+  Size? _laidOutSize;
+
+  // HWND mode: the native window follows this view and hides while it is
+  // not shown. Read in build, so a change rebuilds and runs the tracker.
+  bool _tickerEnabled = true;
+  int? _viewId;
+  bool? _hostWindowHidden;
+  static final _noClip = Int32List(0);
+  Int32List _hostWindowClip = _noClip;
+  bool _desiredHostHidden = true;
+  Int32List _desiredHostClip = _noClip;
+  (Offset, Size, double)? _hostWindowPlacement;
+
+  // Flutter cannot paint over the window, so it is cut out or hidden under
+  // Flutter content; this capture of the page is drawn in its place.
+  // Own decoded pixels directly: these one-use captures must not fill the
+  // application's shared ImageCache.
+  ui.Image? _coverSnapshot;
+  bool _coverSnapshotRequested = false;
+  bool _awaitingCoverSnapshot = false;
+  int _coverSnapshotGeneration = 0;
+
   final _controller = CustomPlatformViewController();
   final _focusNode = FocusNode();
 
@@ -417,27 +610,18 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
 
   PlatformUtil _platformUtil = PlatformUtil.instance();
 
+  // The view hosting this widget; null until the first dependency pass.
+  FlutterView? _flutterView;
+  bool _initializeRequested = false;
+  int _hostChangeGeneration = 0;
+  Future<void> _hostChangeFuture = Future<void>.value();
+
   @override
   void initState() {
     super.initState();
 
     _platformUtil.addListener(this);
-
-    // `initialize` reports native creation failures through
-    // WindowsWebViewCreationFailures, then rethrows for direct callers. This
-    // widget has no per-instance creation-error callback, so consume that
-    // rethrown Future here instead of producing an unhandled async error.
-    _controller
-        .initialize(
-          onPlatformViewCreated: (id) {
-            if (!mounted) return;
-            widget.onPlatformViewCreated?.call(id);
-            setState(() {});
-          },
-          creationKey: widget.creationKey,
-          arguments: widget.creationParams,
-        )
-        .ignore();
+    WidgetsBinding.instance.addObserver(this);
 
     _listener = AppLifecycleListener(
       onStateChange: (state) {
@@ -451,19 +635,80 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
       },
     );
 
-    // Report initial surface size and widget position
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _reportSurfaceSize();
-      _reportWidgetPosition();
-    });
-
     _cursorSubscription = _controller._cursor.listen((cursor) {
       if (!mounted) return;
       setState(() {
         _cursor = cursor;
       });
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final view = View.maybeOf(context);
+    final previousViewId = _flutterView?.viewId;
+    _flutterView = view;
+    if (!_initializeRequested) {
+      _initializeRequested = true;
+      // initialize reports creation failures before rethrowing; this widget
+      // has no creation-error callback, so consume the reported failure.
+      _controller
+          .initialize(
+            onPlatformViewCreationDetails: (details) {
+              if (!mounted) return;
+              widget.onPlatformViewCreationDetails?.call(details);
+            },
+            onPlatformViewCreated: (id) {
+              if (!mounted) return;
+              widget.onPlatformViewCreated?.call(id);
+              setState(() {});
+              if (_isHwndMode) {
+                SchedulerBinding.instance.addPostFrameCallback(
+                  _trackHostWindow,
+                );
+              }
+            },
+            creationKey: widget.creationKey,
+            arguments: widget.creationParams,
+            // The implicit view keeps the single-window creation arguments.
+            flutterViewId:
+                view?.viewId == PlatformDispatcher.instance.implicitView?.viewId
+                ? null
+                : view?.viewId,
+          )
+          .ignore();
+      return;
+    }
+    if (view != null && view.viewId != previousViewId) {
+      // Keep native rehosts ordered, but skip targets superseded while native
+      // creation or an earlier rehost was pending. Those windows may be gone.
+      final generation = ++_hostChangeGeneration;
+      _hostChangeFuture = _hostChangeFuture
+          .then((_) => _rehost(view.viewId, generation))
+          .catchError((Object _) {});
+    }
+  }
+
+  Future<void> _rehost(int viewId, int generation) async {
+    await _controller.ready;
+    if (!mounted || generation != _hostChangeGeneration) return;
+    await _controller._setFlutterViewId(viewId);
+    if (!mounted || generation != _hostChangeGeneration) return;
+    _reportSurfaceSize();
+    _reportWidgetPosition();
+  }
+
+  double get _scaleFactor =>
+      widget.scaleFactor ??
+      _flutterView?.devicePixelRatio ??
+      PlatformDispatcher.instance.implicitView?.devicePixelRatio ??
+      1.0;
+
+  @override
+  void didChangeMetrics() {
+    _reportSurfaceSize();
+    _reportWidgetPosition();
   }
 
   @override
@@ -474,6 +719,8 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
 
   @override
   Widget build(BuildContext context) {
+    _tickerEnabled = TickerMode.of(context);
+    _viewId = View.of(context).viewId;
     return Focus(
       autofocus: true,
       focusNode: _focusNode,
@@ -493,6 +740,23 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
   }
 
   Widget _buildInner() {
+    // SizeChangedLayoutNotifier skips the first layout, which for a view built
+    // before it was laid out (a kept-alive hidden page) is the only one.
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.biggest != _laidOutSize) {
+          _laidOutSize = constraints.biggest;
+          _reportSurfaceSize();
+          SchedulerBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _reportWidgetPosition();
+          });
+        }
+        return _buildContent();
+      },
+    );
+  }
+
+  Widget _buildContent() {
     return NotificationListener<SizeChangedLayoutNotification>(
       onNotification: (notification) {
         _reportSurfaceSize();
@@ -500,8 +764,18 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
         return true;
       },
       child: SizeChangedLayoutNotifier(
-        child: _controller.value.isInitialized
+        child: !_controller.value.isInitialized
+            ? const SizedBox()
+            : _isHwndMode
+            // The native window takes the input itself. The opaque listener
+            // only makes this view a hit-test target for the coverage check.
             ? Listener(
+                behavior: HitTestBehavior.opaque,
+                child: _coverSnapshot == null
+                    ? null
+                    : RawImage(image: _coverSnapshot, fit: BoxFit.fill),
+              )
+            : Listener(
                 onPointerHover: (ev) {
                   // ev.kind is for whatever reason not set to touch
                   // even on touch input
@@ -706,8 +980,7 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
                     filterQuality: widget.filterQuality,
                   ),
                 ),
-              )
-            : const SizedBox(),
+              ),
       ),
     );
   }
@@ -794,17 +1067,24 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
     }
   }
 
-  void _reportSurfaceSize() async {
+  // Layout, pointer and window events can each ask for this several times per
+  // frame; each one is a native round trip, so send at most once per frame.
+  void _reportSurfaceSize() {
+    if (_surfaceSizeReportScheduled) return;
+    _surfaceSizeReportScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      _surfaceSizeReportScheduled = false;
+      if (mounted) _sendSurfaceSize();
+    });
+    SchedulerBinding.instance.ensureVisualUpdate();
+  }
+
+  void _sendSurfaceSize() async {
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
-    if (box != null) {
+    if (box != null && box.hasSize) {
       await _controller.ready;
       if (!mounted || !box.attached) return;
-      unawaited(
-        _controller._setSize(
-          box.size,
-          widget.scaleFactor ?? window.devicePixelRatio,
-        ),
-      );
+      unawaited(_controller._setSize(box.size, _scaleFactor));
     }
   }
 
@@ -812,22 +1092,261 @@ class _CustomPlatformViewState extends State<CustomPlatformView>
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
     if (box != null) {
       await _controller.ready;
-      if (!mounted || !box.attached) return;
+      if (!mounted || !box.attached || _isHwndMode) return;
       final position = box.localToGlobal(Offset.zero);
-      unawaited(
-        _controller._setPosition(
-          position,
-          widget.scaleFactor ?? window.devicePixelRatio,
-        ),
-      );
+      unawaited(_controller._setPosition(position, _scaleFactor));
     }
+  }
+
+  bool get _isHwndMode =>
+      _controller.value.isInitialized &&
+      _controller.renderMode == WindowsWebViewRenderMode.hwnd;
+
+  /// Runs after every frame while the view lives in HWND mode.
+  void _trackHostWindow(Duration _) {
+    if (!mounted || !_isHwndMode) return;
+    final box = _key.currentContext?.findRenderObject() as RenderBox?;
+    var hidden = !_tickerEnabled;
+    var covered = false;
+    var clip = _noClip;
+    if (box == null || !box.attached || !box.hasSize) {
+      hidden = true;
+    } else {
+      final transform = box.getTransformTo(null);
+      // An unpainted kept-alive child (an inactive page) gets a zero transform.
+      if (transform.determinant() == 0) {
+        hidden = true;
+      } else {
+        final placement = (
+          MatrixUtils.transformPoint(transform, Offset.zero),
+          box.size,
+          _scaleFactor,
+        );
+        if (placement != _hostWindowPlacement) {
+          _hostWindowPlacement = placement;
+          unawaited(_controller._setSize(placement.$2, placement.$3));
+          unawaited(_controller._setPosition(placement.$1, placement.$3));
+        }
+        final rects = _coveringRects(box, transform);
+        if (rects == null) {
+          covered = true;
+          hidden = true;
+        } else if (rects.isNotEmpty) {
+          covered = true;
+          clip = _hostClip(rects, placement.$1, placement.$3);
+        }
+      }
+    }
+    _updateHostWindow(
+      hidden: hidden,
+      clip: clip,
+      covered: covered && _tickerEnabled,
+    );
+    SchedulerBinding.instance.addPostFrameCallback(_trackHostWindow);
+  }
+
+  static const _coverSnapshotTimeout = Duration(milliseconds: 300);
+
+  void _updateHostWindow({
+    required bool hidden,
+    required Int32List clip,
+    required bool covered,
+  }) {
+    final newlyHiddenByCover = covered && hidden && !_desiredHostHidden;
+    _desiredHostHidden = hidden;
+    _desiredHostClip = clip;
+    if (!covered) {
+      _coverSnapshotRequested = false;
+      _awaitingCoverSnapshot = false;
+    } else if ((!_coverSnapshotRequested || newlyHiddenByCover) &&
+        _hostWindowHidden == false) {
+      // Captured before cutting or hiding: a hidden page may not render.
+      // A persistent corner cover must not reuse its old capture when a
+      // dialog later hides the whole page.
+      _coverSnapshotRequested = true;
+      _awaitingCoverSnapshot = true;
+      unawaited(_captureCoverSnapshot(++_coverSnapshotGeneration));
+    }
+    // Only going under a cover waits for the capture; other hides do not.
+    if (_awaitingCoverSnapshot) return;
+    _sendHostWindowState();
+    if (!covered && _coverSnapshot != null) {
+      final previous = _coverSnapshot;
+      setState(() => _coverSnapshot = null);
+      previous?.dispose();
+    }
+  }
+
+  Future<void> _captureCoverSnapshot(int generation) async {
+    bool stillCovered() =>
+        mounted &&
+        _coverSnapshotRequested &&
+        generation == _coverSnapshotGeneration;
+    void release() {
+      if (!stillCovered() || !_awaitingCoverSnapshot) return;
+      _awaitingCoverSnapshot = false;
+      _sendHostWindowState();
+    }
+
+    // Past the limit the window is cut or hidden anyway; a late capture is
+    // still shown under it.
+    final limit = Timer(_coverSnapshotTimeout, release);
+    ui.Image? image;
+    try {
+      final bytes = await _controller._captureHostWindowPreview();
+      if (bytes != null && stillCovered()) {
+        final codec = await ui.instantiateImageCodec(bytes);
+        try {
+          if (stillCovered()) image = (await codec.getNextFrame()).image;
+        } finally {
+          codec.dispose();
+        }
+      }
+    } catch (_) {
+      image = null;
+    }
+    if (image == null || !stillCovered()) {
+      image?.dispose();
+      limit.cancel();
+      release();
+      return;
+    }
+    final previous = _coverSnapshot;
+    setState(() => _coverSnapshot = image);
+    previous?.dispose();
+    // Cut the window only once the frame with the snapshot is painted.
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      limit.cancel();
+      release();
+    });
+  }
+
+  void _sendHostWindowState() {
+    final hidden = _desiredHostHidden;
+    // The cut is set before showing, so the window never flashes uncut.
+    if (!hidden && !listEquals(_desiredHostClip, _hostWindowClip)) {
+      _hostWindowClip = _desiredHostClip;
+      unawaited(_controller._setHostWindowClip(_hostWindowClip));
+    }
+    if (hidden != _hostWindowHidden) {
+      _hostWindowHidden = hidden;
+      unawaited(_controller._setHostWindowHidden(hidden));
+    }
+  }
+
+  /// Logical rects relative to [origin], rounded outward to physical pixels.
+  static Int32List _hostClip(List<Rect> rects, Offset origin, double scale) {
+    final values = Int32List(rects.length * 4);
+    for (var i = 0; i < rects.length; i++) {
+      final rect = rects[i].shift(-origin);
+      values[i * 4] = (rect.left * scale).floor();
+      values[i * 4 + 1] = (rect.top * scale).floor();
+      values[i * 4 + 2] = (rect.right * scale).ceil();
+      values[i * 4 + 3] = (rect.bottom * scale).ceil();
+    }
+    return values;
+  }
+
+  static const _maxClipRects = 16;
+
+  /// Global rects of Flutter content painted over the view, or null when the
+  /// window has to hide entirely. Probes overlapping render bounds instead of
+  /// a grid that misses small menus; custom hit shapes may need explicit pause.
+  List<Rect>? _coveringRects(RenderBox box, Matrix4 transform) {
+    final viewId = _viewId;
+    if (viewId == null) return const [];
+    final bounds = MatrixUtils.transformRect(transform, Offset.zero & box.size);
+    // Cache the hit's ancestry, not whether a rect was covered: unrelated
+    // objects can have the same bounds or centers.
+    final hitAncestors = <Offset, Set<RenderObject>?>{};
+    final rects = <Rect>[];
+    Set<RenderObject>? coveringAncestorsAt(Offset position) =>
+        hitAncestors.putIfAbsent(position, () {
+          final result = HitTestResult();
+          WidgetsBinding.instance.hitTestInView(result, position, viewId);
+          for (final entry in result.path) {
+            if (identical(entry.target, box)) return null;
+            final ancestors = <RenderObject>{};
+            RenderObject? ancestor = entry.target is RenderObject
+                ? entry.target as RenderObject
+                : null;
+            while (ancestor != null && !identical(ancestor, box)) {
+              ancestors.add(ancestor);
+              ancestor = ancestor.parent;
+            }
+            if (ancestor == null) return ancestors;
+          }
+          // Preserve the conservative fallback when the view is not hit at all.
+          return <RenderObject>{};
+        });
+
+    final centerCovered = coveringAncestorsAt(bounds.center) != null;
+
+    void collect(RenderObject object, Rect clip) {
+      if (rects.length > _maxClipRects) return;
+      if (object is RenderIgnorePointer && object.ignoring) return;
+      final transform = object.getTransformTo(null);
+      if (transform.determinant() == 0) return;
+      final overlap = MatrixUtils.transformRect(
+        transform,
+        object.paintBounds,
+      ).intersect(clip);
+      // AbsorbPointer consumes hits without adding itself to the hit path.
+      final absorbsPointers = object is RenderAbsorbPointer && object.absorbing;
+      if (!overlap.isEmpty &&
+          (absorbsPointers ||
+              (coveringAncestorsAt(overlap.center)?.contains(object) ??
+                  false))) {
+        rects.add(overlap);
+        return;
+      }
+      object.visitChildren((child) {
+        if (!object.paintsChild(child)) return;
+        final childClip = object.describeApproximatePaintClip(child);
+        final clipped = childClip == null
+            ? clip
+            : clip.intersect(MatrixUtils.transformRect(transform, childClip));
+        if (!clipped.isEmpty) collect(child, clipped);
+      });
+    }
+
+    RenderObject child = box;
+    for (var parent = child.parent; parent != null; parent = child.parent) {
+      var afterChild = false;
+      parent.visitChildren((sibling) {
+        if (identical(sibling, child)) {
+          afterChild = true;
+          return;
+        }
+        if (!afterChild || !parent!.paintsChild(sibling)) return;
+        final clip = parent.describeApproximatePaintClip(sibling);
+        final clipped = clip == null
+            ? bounds
+            : bounds.intersect(
+                MatrixUtils.transformRect(parent.getTransformTo(null), clip),
+              );
+        if (!clipped.isEmpty) collect(sibling, clipped);
+      });
+      if (rects.length > _maxClipRects) return null;
+      child = parent;
+    }
+    // Hide when the walk missed what covers the center, or one rect covers
+    // the whole view (a modal barrier).
+    if (centerCovered && !rects.any((rect) => rect.contains(bounds.center))) {
+      return null;
+    }
+    if (rects.any((rect) => rect.intersect(bounds) == bounds)) return null;
+    return rects;
   }
 
   @override
   void dispose() {
+    _coverSnapshotRequested = false;
+    _coverSnapshot?.dispose();
     _tapFocusTimer?.cancel();
     _flingTicker?.dispose();
     _platformUtil.removeListener(this);
+    WidgetsBinding.instance.removeObserver(this);
     _cursorSubscription?.cancel();
     _controller.dispose();
     _focusNode.dispose();

@@ -1,12 +1,111 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
+#include <stdexcept>
+#include <thread>
+#include <string>
+#include <vector>
 
 #include "in_app_webview/browser_process_gate.h"
+#include "custom_platform_view/frame_compare_gate.h"
+#include "surface_pool_slot_test_cases.h"
+#include "delayed_texture_trim_test_cases.h"
+#include "one_shot_callback_test_cases.h"
+#include "prewarm_operation_test_cases.h"
+#include "async_resource_build_test_cases.h"
+#include "background_probe_test_cases.h"
+#include "module_probe_launcher_test_cases.h"
+#include "native_focus_test_cases.h"
+#include "webview_lifecycle_test_cases.h"
+#include "browser_process_gate_test_cases.h"
+#include "custom_platform_view/util/rohelper.h"
 #include "in_app_webview/webview_visibility_state.h"
+#include "plugin_scripts_js/javascript_bridge_message.h"
 #include "types/base_callback_result.h"
+#include "types/lifetime_token.h"
+#include "types/custom_scheme_registration.h"
+#include "utils/flutter_view_hwnd.h"
 
 namespace flutter_inappwebview_plugin::test {
+
+TEST(DelayedTextureTrim, QuietIntervalCancellationAndOwnership) {
+  delayed_texture_trim_test::RunAll();
+}
+
+TEST(WebViewLifecycle, WaitsForNativeSuspendCallback) {
+  webview_lifecycle_test::waitsForSuspendCallback();
+}
+
+TEST(WebViewLifecycle, SuccessfulHresultCanRejectSuspend) {
+  webview_lifecycle_test::successfulHresultCanRejectSuspend();
+}
+
+TEST(WebViewLifecycle, FailedHresultCannotConfirmSuspend) {
+  webview_lifecycle_test::failedHresultCannotConfirmSuspend();
+}
+
+TEST(WebViewLifecycle, ResumePreemptsPauseWaitingAtGate) {
+  webview_lifecycle_test::resumePreemptsPauseWaitingAtGate();
+}
+
+TEST(WebViewLifecycle, LateSuspendSuccessRequiresCorrectiveResume) {
+  webview_lifecycle_test::lateSuspendSuccessRequiresCorrectiveResume();
+}
+
+TEST(WebViewLifecycle, LateRefusalDoesNotResumeAgain) {
+  webview_lifecycle_test::lateRefusalDoesNotResumeAgain();
+}
+
+TEST(WebViewLifecycle, RapidPauseResumePausePreservesNewestRequest) {
+  webview_lifecycle_test::rapidPauseResumePausePreservesNewestRequest();
+}
+
+TEST(WebViewLifecycle, DuplicatePausesWaitForOneNativeOperation) {
+  webview_lifecycle_test::duplicatePausesWaitForOneNativeOperation();
+}
+
+TEST(WebViewLifecycle, TimeoutBeforeDispatchClearsPendingWork) {
+  webview_lifecycle_test::timeoutBeforeDispatchClearsPendingWork();
+}
+
+TEST(WebViewLifecycle, TimeoutDuringSuspendIgnoresLateSuccess) {
+  webview_lifecycle_test::timeoutDuringSuspendIgnoresLateSuccess();
+}
+
+TEST(WebViewLifecycle, LostCallbackCanRecoverAfterSuccessfulResume) {
+  webview_lifecycle_test::lostCallbackCanRecoverAfterSuccessfulResume();
+}
+
+TEST(WebViewLifecycle, RetiredCompletionCanResumeOnlyOnce) {
+  webview_lifecycle_test::retiredCompletionCanResumeOnlyOnce();
+}
+
+TEST(WebViewLifecycle, FailedResumeDoesNotRetirePendingSuspend) {
+  webview_lifecycle_test::failedResumeDoesNotRetirePendingSuspend();
+}
+
+TEST(WebViewLifecycle, DisposalCompletesAndPreventsLateAccess) {
+  webview_lifecycle_test::disposalCompletesAndPreventsLateAccess();
+}
+
+TEST(WebViewLifecycle, VisibilityOrResumeFailureCannotSucceed) {
+  webview_lifecycle_test::visibilityOrResumeFailureCannotSucceed();
+}
+
+TEST(WebViewLifecycle, IndependentViewsNeverCancelEachOther) {
+  webview_lifecycle_test::independentViewsNeverCancelEachOther();
+}
+
+TEST(WebViewLifecycle, CompletionCanStartAnotherRequest) {
+  webview_lifecycle_test::completionCanStartAnotherRequest();
+}
+
+TEST(WebViewLifecycle, RepeatedLifecyclesReleaseReplyOwners) {
+  webview_lifecycle_test::repeatedLifecyclesReleaseReplyOwners();
+}
 
 namespace {
 
@@ -75,9 +174,9 @@ TEST(BrowserProcessGateRegistry, ResponsiveVerdictCachedWithinInterval) {
 
 TEST(BrowserProcessGateRegistry, SeparateBrowsersProbeIndependently) {
   GateHarness h;
-  int a = 0;
+  int a = 0, b = 0;
   h.gate.tryAcquire(7, &a);
-  h.gate.tryAcquire(8, &a);
+  h.gate.tryAcquire(8, &b);
   EXPECT_EQ(h.probeCount, 2);
   EXPECT_EQ(h.scheduled, 2);
 }
@@ -115,6 +214,116 @@ TEST(BrowserProcessGateRegistry, InvalidateForcesFreshProbe) {
   h.gate.invalidate(7);
   h.gate.tryAcquire(7, &a);
   EXPECT_EQ(h.probeCount, 2);
+}
+
+TEST(BrowserProcessGateRegistry, ResponsiveOwnersOutlivePendingWork) {
+  browser_process_gate_test::responsiveOwnersOutlivePendingWork();
+}
+
+TEST(BrowserProcessGateRegistry, ClosingOnePreservesSharedRetry) {
+  browser_process_gate_test::closingOnePreservesSharedRetry();
+}
+
+TEST(BrowserProcessGateRegistry, LastOwnerCancelsAndReleasesCaches) {
+  browser_process_gate_test::lastOwnerCancelsAndReleasesCaches();
+}
+
+TEST(BrowserProcessGateRegistry, TimeoutRetainsOwnership) {
+  browser_process_gate_test::timeoutRetainsOwnership();
+}
+
+TEST(BrowserProcessGateRegistry, PidReuseRequiresFreshProbe) {
+  browser_process_gate_test::pidReuseRequiresFreshProbe();
+}
+
+TEST(BrowserProcessGateRegistry, MovingOwnerPreservesOtherOwners) {
+  browser_process_gate_test::movingOwnerPreservesOtherOwners();
+}
+
+TEST(BrowserProcessGateRegistry, ProcessFailurePreservesOtherOwners) {
+  browser_process_gate_test::processFailurePreservesOtherOwners();
+}
+
+TEST(BrowserProcessGateRegistry, DrainedWaitersRecheckOwnership) {
+  browser_process_gate_test::drainedWaitersRecheckOwnership();
+}
+
+TEST(BrowserProcessGateRegistry, ReleaseHooksObserveConsistentOwnership) {
+  browser_process_gate_test::releaseHooksObserveConsistentOwnership();
+}
+
+TEST(BrowserProcessGateRegistry, RetryCancellationCanReleaseLastOwner) {
+  browser_process_gate_test::retryCancellationCanReleaseLastOwner();
+}
+
+TEST(BrowserProcessGateRegistry, RepeatedCloseReleasesBookkeeping) {
+  browser_process_gate_test::repeatedCloseReleasesBookkeeping();
+}
+
+TEST(AsyncResourceBuild, AdoptsLateCompletionExactlyOnce) {
+  async_resource_build_test::lateCompletion();
+}
+
+TEST(AsyncResourceBuild, CloseDuringInitializationKeepsWorkerAlive) {
+  async_resource_build_test::closeDuringInitialization();
+}
+
+TEST(AsyncResourceBuild, CloseDuringFailedInitializationReleasesPartialResources) {
+  async_resource_build_test::closeDuringInitialization(true);
+}
+
+TEST(AsyncResourceBuild, FailedInitializationRemainsUnavailable) {
+  async_resource_build_test::unavailableComparer();
+}
+
+TEST(BackgroundProbe, PendingDoesNotWaitOrCacheUnsupported) {
+  background_probe_test::pendingThenReady();
+}
+
+TEST(BackgroundProbe, UnsupportedIsReady) {
+  background_probe_test::unsupportedIsReady();
+}
+
+TEST(BackgroundProbe, ThrowingProbeYieldsDefaultResult) {
+  background_probe_test::throwingProbe();
+}
+
+TEST(BackgroundProbe, FailedLaunchDoesNotRunInline) {
+  background_probe_test::failedLaunch();
+}
+
+TEST(BackgroundProbe, OffThreadAndDestroyedBeforeCompletion) {
+  background_probe_test::offThreadAndDestroyedWhilePending();
+}
+
+TEST(NativeFocus, FocusInsideHostOnly) {
+  native_focus_test::focusInsideHostOnly();
+}
+
+TEST(ModuleProbeLauncher, KeepsDllLoadedUntilCallbackReturns) {
+  module_probe_launcher_test::dllLifetime();
+}
+
+TEST(RoHelper, ChangedModeDoesNotUninitializeExistingApartment) {
+  bool retainedApartment = false;
+  std::thread worker([&]() {
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized)) return;
+    {
+      rx::RoHelper helper(RO_INIT_MULTITHREADED);
+    }
+    APTTYPE type;
+    APTTYPEQUALIFIER qualifier;
+    retainedApartment = SUCCEEDED(CoGetApartmentType(&type, &qualifier)) &&
+      (type == APTTYPE_STA || type == APTTYPE_MAINSTA);
+    CoUninitialize();
+  });
+  worker.join();
+  EXPECT_TRUE(retainedApartment);
+}
+
+TEST(OneShotCallback, CallbackOwnershipAndCompletionBehavior) {
+  runOneShotCallbackTests();
 }
 
 namespace {
@@ -198,6 +407,125 @@ TEST(BaseCallbackResult, DoesNotRunOwnerGoneCleanupWhileOwnerIsAlive) {
   callback->Success(flutter::EncodableValue(true));
 
   EXPECT_EQ(cleanupCount, 0);
+}
+
+// Mirrors CallJsHandlerCallback: Dart replies null for an unregistered
+// handler, and the codec delivers it as Success() without a value.
+TEST(BaseCallbackResult, NullReplyToPointerResultHasNoValue) {
+  BaseCallbackResult<const flutter::EncodableValue*> callback;
+  callback.decodeResult = [](const flutter::EncodableValue* value) {
+    return std::optional<const flutter::EncodableValue*>(value);
+  };
+  auto ran = false;
+  auto hadValue = true;
+  callback.defaultBehaviour =
+      [&](const std::optional<const flutter::EncodableValue*> response) {
+        ran = true;
+        hadValue = response.has_value();
+      };
+
+  callback.Success();
+
+  EXPECT_TRUE(ran);
+  EXPECT_FALSE(hadValue);
+}
+
+TEST(BaseCallbackResult, PointerReplyKeepsItsValue) {
+  BaseCallbackResult<const flutter::EncodableValue*> callback;
+  callback.decodeResult = [](const flutter::EncodableValue* value) {
+    return std::optional<const flutter::EncodableValue*>(value);
+  };
+  std::string seen;
+  callback.defaultBehaviour =
+      [&](const std::optional<const flutter::EncodableValue*> response) {
+        if (response.has_value()) {
+          seen = std::get<std::string>(*response.value());
+        }
+      };
+
+  callback.Success(flutter::EncodableValue(std::string("\"ok\"")));
+
+  EXPECT_EQ(seen, "\"ok\"");
+}
+
+TEST(JavaScriptBridgeMessage, SplitsHeaderFromUnparsedArguments) {
+  const auto call = JavaScriptBridgeMessage::parseCall(
+      std::string(R"(fiaw1:{"name":"callHandler","body":{"handlerName":"h"}})") +
+      "\n" + R"(["line\nbreak",{"k":1}])");
+  ASSERT_TRUE(call.has_value());
+  EXPECT_EQ(call->header["body"]["handlerName"], "h");
+  EXPECT_EQ(call->argsJson, R"(["line\nbreak",{"k":1}])");
+}
+
+TEST(JavaScriptBridgeMessage, IgnoresStringsThatAreNotCalls) {
+  EXPECT_FALSE(JavaScriptBridgeMessage::parseCall("hello").has_value());
+  EXPECT_FALSE(
+      JavaScriptBridgeMessage::parseCall(R"(fiaw1:{"a":1})").has_value());
+  EXPECT_FALSE(
+      JavaScriptBridgeMessage::parseCall("fiaw1:not json\n[]").has_value());
+}
+
+TEST(JavaScriptBridgeMessage, ResolutionEmbedsTheDartJson) {
+  EXPECT_EQ(JavaScriptBridgeMessage::resolution("flutter_inappwebview", 7,
+                                                R"({"a":[1,2]})"),
+            R"({"flutter_inappwebview":{"id":7,"v":{"a":[1,2]}}})");
+}
+
+TEST(JavaScriptBridgeMessage, ErrorsAreEscapedInBothPaths) {
+  const std::string message = "bad 'quote'\nand \\ slash";
+  const auto rejection = nlohmann::json::parse(
+      JavaScriptBridgeMessage::rejection("b", 3, message));
+  EXPECT_EQ(rejection["b"]["e"], message);
+  const auto script =
+      JavaScriptBridgeMessage::settleScript("b", 3, "null", message);
+  EXPECT_NE(script.find(R"(new Error("bad 'quote'\nand \\ slash"))"),
+            std::string::npos);
+}
+
+TEST(SurfacePoolSlot, PreservesOwnershipAcrossCaptureAndRasterThreads) {
+  EXPECT_NO_THROW(RunSurfacePoolSlotTests());
+}
+
+TEST(FrameCompareGate, KeepsComparingWhileIdenticalFramesArrive) {
+  FrameCompareGate gate(4, 10);
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(gate.shouldCompare());
+    gate.recordResult(i % 3 == 0);
+  }
+}
+
+TEST(FrameCompareGate, PausesAfterARunOfChangedFramesAndRetries) {
+  FrameCompareGate gate(4, 10);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(gate.shouldCompare());
+    gate.recordResult(true);
+  }
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_FALSE(gate.shouldCompare());
+  }
+  EXPECT_TRUE(gate.shouldCompare());
+}
+
+TEST(FrameCompareGate, AnIdenticalFrameRestartsTheRun) {
+  FrameCompareGate gate(4, 10);
+  for (int i = 0; i < 3; ++i) {
+    gate.shouldCompare();
+    gate.recordResult(true);
+  }
+  gate.shouldCompare();
+  gate.recordResult(false);
+  gate.shouldCompare();
+  gate.recordResult(true);
+  EXPECT_TRUE(gate.shouldCompare());
+}
+
+TEST(FrameCompareGate, ResetEndsAPause) {
+  FrameCompareGate gate(1, 10);
+  gate.shouldCompare();
+  gate.recordResult(true);
+  EXPECT_FALSE(gate.shouldCompare());
+  gate.reset();
+  EXPECT_TRUE(gate.shouldCompare());
 }
 
 TEST(WebViewVisibilityState, StartsVisible) {
@@ -286,4 +614,79 @@ TEST(WebViewVisibilityState, DeferredDeliveryCoalescesToLatestState) {
   EXPECT_FALSE(state.needsApply());
 }
 
+TEST(LifetimeToken, WeakHandleTracksOwnerLifetime) {
+  std::weak_ptr<void> alive;
+  {
+    LifetimeToken token;
+    alive = token.weak();
+    EXPECT_FALSE(alive.expired());
+    EXPECT_FALSE(token.expired());
+  }
+  EXPECT_TRUE(alive.expired());
+}
+
+TEST(LifetimeToken, ExpireInvalidatesHandlesBeforeDestruction) {
+  LifetimeToken token;
+  const auto alive = token.weak();
+  token.expire();
+  EXPECT_TRUE(alive.expired());
+  EXPECT_TRUE(token.expired());
+}
+
 }  // namespace flutter_inappwebview_plugin::test
+
+namespace flutter_inappwebview_plugin::test {
+
+TEST(PendingWebViewHosts, SurvivesSourceWindowClosureAndReattaches) {
+  const auto source = CreateWindowEx(0, L"STATIC", L"", WS_POPUP,
+    0, 0, 100, 100, nullptr, nullptr, nullptr, nullptr);
+  const auto destination = CreateWindowEx(0, L"STATIC", L"", WS_POPUP,
+    0, 0, 100, 100, nullptr, nullptr, nullptr, nullptr);
+  const auto parking = CreateWindowEx(0, L"STATIC", L"", WS_POPUP,
+    0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+  const auto pendingHost = CreateWindowEx(0, L"STATIC", L"", WS_CHILD,
+    0, 0, 50, 50, source, nullptr, nullptr, nullptr);
+  const auto otherHost = CreateWindowEx(0, L"STATIC", L"", WS_CHILD,
+    0, 0, 50, 50, destination, nullptr, nullptr, nullptr);
+  ASSERT_TRUE(source && destination && parking && pendingHost && otherHost);
+
+  const std::set<HWND> pending{ pendingHost, otherHost };
+  ParkPendingWebViewHosts(pending, source, parking);
+  DestroyWindow(source);
+  EXPECT_TRUE(IsWindow(pendingHost));
+  EXPECT_EQ(GetParent(pendingHost), parking);
+  EXPECT_EQ(GetParent(otherHost), destination);
+  SetParent(pendingHost, destination);
+  DestroyWindow(parking);
+  EXPECT_TRUE(IsWindow(pendingHost));
+  EXPECT_EQ(GetParent(pendingHost), destination);
+  DestroyWindow(destination);
+  EXPECT_FALSE(IsWindow(pendingHost));
+  EXPECT_FALSE(IsWindow(otherHost));
+}
+
+}  // namespace flutter_inappwebview_plugin::test
+
+TEST(PrewarmOperation, CompletionTimeoutAndWorkerLifetime) {
+  flutter_inappwebview_plugin::test::runPrewarmOperationTests();
+}
+
+TEST(CustomSchemeRegistration, OwnsConvertedOriginsAndReturnedComReference) {
+  const std::vector<std::string> allowedOrigins{
+    "https://a.example", "https://long-enough-to-require-a-heap-allocation.example"
+  };
+  flutter_inappwebview_plugin::CustomSchemeRegistration registration(
+    "test", allowedOrigins, true, true);
+  auto native = registration.toWebView2CustomSchemeRegistration();
+  ASSERT_NE(native.Get(), nullptr);
+  EXPECT_EQ(native->AddRef(), 2u);
+  EXPECT_EQ(native->Release(), 1u);
+  UINT32 count = 0;
+  LPWSTR* origins = nullptr;
+  ASSERT_EQ(native->GetAllowedOrigins(&count, &origins), S_OK);
+  ASSERT_EQ(count, 2u);
+  EXPECT_STREQ(origins[0], L"https://a.example");
+  EXPECT_STREQ(origins[1], L"https://long-enough-to-require-a-heap-allocation.example");
+  for (UINT32 index = 0; index < count; ++index) CoTaskMemFree(origins[index]);
+  CoTaskMemFree(origins);
+}

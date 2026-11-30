@@ -6,6 +6,8 @@
 #include "../utils/gl_context.h"
 #include "../utils/log.h"
 #include "in_app_webview.h"
+#include "simd_convert.h"
+#include "zero_copy.h"
 
 // Use the shared HasCurrentGLContext from gl_context.h
 static gboolean has_current_gl_context() {
@@ -70,6 +72,11 @@ static gboolean check_egl_image_extension(InAppWebViewEGLTexture* self) {
   }
 
   self->extension_checked = TRUE;
+
+  // Match the producer's readback mode; keep GL uploads available without EGL sharing.
+  if (flutter_inappwebview_plugin::IsZeroCopyDisabled()) {
+    return FALSE;
+  }
 
   // Check for the extension
   const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
@@ -142,11 +149,16 @@ static gboolean inappwebview_egl_texture_populate(FlTextureGL* texture, uint32_t
   // glEGLImageTargetTexture2DOES calls made while the display that created
   // it is current; the DMA-BUF it wraps is not display-bound, so we can
   // freely create a fresh image per frame here.
-  if (self->webview != nullptr && check_egl_image_extension(self)) {
+  const bool inline_zero_copy_requested =
+      self->webview != nullptr && self->webview->ShouldAttemptFlutterEglImport();
+  bool current_frame_is_dma_buf = false;
+  bool imported_current_frame = false;
+  if (inline_zero_copy_requested && check_egl_image_extension(self)) {
     uint32_t img_width = 0;
     uint32_t img_height = 0;
     void* egl_image = self->webview->ImportCurrentBufferToEglImage(
-        reinterpret_cast<void*>(eglGetCurrentDisplay()), &img_width, &img_height);
+        reinterpret_cast<void*>(eglGetCurrentDisplay()), &img_width, &img_height,
+        &current_frame_is_dma_buf);
 
     if (egl_image != nullptr && img_width > 0 && img_height > 0) {
       // Create texture if needed
@@ -187,10 +199,20 @@ static gboolean inappwebview_egl_texture_populate(FlTextureGL* texture, uint32_t
       *name = self->texture_id;
       *out_width = img_width;
       *out_height = img_height;
+      imported_current_frame = true;
 
       g_mutex_unlock(&self->mutex);
       return TRUE;
     }
+  } else if (inline_zero_copy_requested) {
+    current_frame_is_dma_buf = self->webview->HasCurrentDmaBufBuffer();
+  }
+
+  // Coordinate a failed Flutter-display import with the WPE producer. The
+  // current frame remains available as a referenced DMA-BUF, and subsequent
+  // frames will use the producer's existing pixel conversion fallback.
+  if (inline_zero_copy_requested && !imported_current_frame) {
+    self->webview->ReportFlutterEglImageImportFailure(current_frame_is_dma_buf);
   }
 
   // Fallback: Try to get pixel buffer from webview (SHM mode)
@@ -209,7 +231,9 @@ static gboolean inappwebview_egl_texture_populate(FlTextureGL* texture, uint32_t
       }
 
       // Reallocate fallback buffer if needed
-      if (self->fallback_buffer_size < required_size) {
+      if (self->fallback_buffer_size < required_size ||
+          flutter_inappwebview_plugin::ShouldShrinkByteBuffer(
+              self->fallback_buffer_size, required_size)) {
         self->fallback_buffer = static_cast<uint8_t*>(g_realloc(self->fallback_buffer, required_size));
         self->fallback_buffer_size = required_size;
       }
